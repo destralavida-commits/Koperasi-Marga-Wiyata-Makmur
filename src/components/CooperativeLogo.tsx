@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { OFFICIAL_COOP_NAME } from '../lib/formatters';
+import React, { useEffect, useState } from 'react';
+import { DEFAULT_COOP_LOGO_URL, OFFICIAL_COOP_NAME } from '../lib/formatters';
 
 interface CooperativeLogoProps {
   logoUrl?: string;
@@ -23,19 +23,29 @@ export const CooperativeLogo: React.FC<CooperativeLogoProps> = ({
   variant = 'light',
   className = '',
 }) => {
-  const [imgError, setImgError] = useState(false);
-  const src = (!imgError && (logoDataUrl || logoUrl)) || '';
+  const primarySrc = logoDataUrl || logoUrl || DEFAULT_COOP_LOGO_URL;
+  const [activeSrc, setActiveSrc] = useState(primarySrc);
 
-  if (src) {
+  useEffect(() => {
+    setActiveSrc(primarySrc);
+  }, [primarySrc]);
+
+  if (activeSrc) {
     return (
       <div
         className={`${SIZE_MAP[size]} rounded-lg overflow-hidden bg-white border border-slate-200 flex items-center justify-center shrink-0 p-1 ${className}`}
       >
         <img
-          src={src}
+          src={activeSrc}
           alt={`Logo ${OFFICIAL_COOP_NAME}`}
           referrerPolicy="no-referrer"
-          onError={() => setImgError(true)}
+          onError={() => {
+            if (activeSrc !== DEFAULT_COOP_LOGO_URL) {
+              setActiveSrc(DEFAULT_COOP_LOGO_URL);
+            } else {
+              setActiveSrc('');
+            }
+          }}
           className="w-full h-full object-contain"
         />
       </div>

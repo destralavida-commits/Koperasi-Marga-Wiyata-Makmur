@@ -4,6 +4,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useToast } from './ToastProvider';
 import { CooperativeLogo } from './CooperativeLogo';
 import {
+  DEFAULT_COOP_LOGO_URL,
   OFFICIAL_APP_TITLE,
   OFFICIAL_COOP_NAME,
   todayISO,
@@ -32,7 +33,7 @@ export const SettingsView: React.FC = () => {
   const [coopName, setCoopName] = useState(settings.cooperativeName);
   const [address, setAddress] = useState(settings.address || '');
   const [phone, setPhone] = useState(settings.phone || '');
-  const [logoUrl, setLogoUrl] = useState(settings.logoUrl || '');
+  const [logoUrl, setLogoUrl] = useState(settings.logoUrl || DEFAULT_COOP_LOGO_URL);
   const [logoDataUrl, setLogoDataUrl] = useState(settings.logoDataUrl || '');
   const [appTitle, setAppTitle] = useState(settings.appTitle);
   const [reportIdentity, setReportIdentity] = useState(settings.reportIdentity || '');
@@ -52,7 +53,7 @@ export const SettingsView: React.FC = () => {
     setCoopName(settings.cooperativeName || OFFICIAL_COOP_NAME);
     setAddress(settings.address || '');
     setPhone(settings.phone || '');
-    setLogoUrl(settings.logoUrl || '');
+    setLogoUrl(settings.logoUrl || (settings.logoDataUrl ? '' : DEFAULT_COOP_LOGO_URL));
     setLogoDataUrl(settings.logoDataUrl || '');
     setAppTitle(settings.appTitle || OFFICIAL_APP_TITLE);
     setReportIdentity(settings.reportIdentity || '');
@@ -217,16 +218,16 @@ export const SettingsView: React.FC = () => {
                     className="hidden"
                   />
                 </label>
-                {(logoUrl || logoDataUrl) && (
+                {(logoDataUrl || (logoUrl && logoUrl !== DEFAULT_COOP_LOGO_URL)) && (
                   <button
                     type="button"
                     onClick={() => {
-                      setLogoUrl('');
+                      setLogoUrl(DEFAULT_COOP_LOGO_URL);
                       setLogoDataUrl('');
                     }}
                     className="px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50"
                   >
-                    Kembalikan ke Placeholder
+                    Gunakan Logo Bawaan Koperasi
                   </button>
                 )}
               </div>

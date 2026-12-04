@@ -1,6 +1,7 @@
 import jsPDF from 'jspdf';
 import autoTable, { RowInput, Styles } from 'jspdf-autotable';
 import {
+  DEFAULT_COOP_LOGO_URL,
   formatDateID,
   formatDateTimeID,
   formatRupiah,
@@ -31,25 +32,31 @@ export interface PdfReportOptions {
   printedBy?: string;
 }
 
+async function fetchImageAsDataUrl(url: string): Promise<string | null> {
+  try {
+    const resp = await fetch(url);
+    if (!resp.ok) return null;
+    const blob = await resp.blob();
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  } catch {
+    return null;
+  }
+}
+
 async function resolveLogoDataUrl(settings: AppSettings): Promise<string | null> {
   if (settings.logoDataUrl && settings.logoDataUrl.startsWith('data:image/')) {
     return settings.logoDataUrl;
   }
   if (settings.logoUrl) {
-    try {
-      const resp = await fetch(settings.logoUrl);
-      const blob = await resp.blob();
-      return await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = reject;
-        reader.readAsDataURL(blob);
-      });
-    } catch {
-      return null;
-    }
+    const custom = await fetchImageAsDataUrl(settings.logoUrl);
+    if (custom) return custom;
   }
-  return null;
+  return await fetchImageAsDataUrl(DEFAULT_COOP_LOGO_URL);
 }
 
 function drawPlaceholderEmblem(doc: jsPDF, x: number, y: number, size: number) {

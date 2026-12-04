@@ -20,6 +20,7 @@ import {
 } from 'firebase/firestore';
 import { auth, db, OperationType, handleFirestoreError, testConnection } from '../lib/firebase';
 import {
+  DEFAULT_COOP_LOGO_URL,
   DEFAULT_UNITS,
   OFFICIAL_APP_TITLE,
   OFFICIAL_COOP_NAME,
@@ -43,7 +44,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   cooperativeName: OFFICIAL_COOP_NAME,
   address: 'Jl. Raya Koperasi No. 1',
   phone: '',
-  logoUrl: '',
+  logoUrl: DEFAULT_COOP_LOGO_URL,
   logoDataUrl: '',
   appTitle: OFFICIAL_APP_TITLE,
   reportIdentity: `${OFFICIAL_APP_TITLE} — ${OFFICIAL_COOP_NAME}`,
@@ -95,7 +96,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [publicBrand, setPublicBrand] = useState<PublicBrandSettings>({
     cooperativeName: OFFICIAL_COOP_NAME,
     appTitle: OFFICIAL_APP_TITLE,
-    logoUrl: '',
+    logoUrl: DEFAULT_COOP_LOGO_URL,
     logoDataUrl: '',
     updatedByUid: 'system',
     updatedAt: null,
@@ -125,6 +126,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             ...data,
             cooperativeName: data.cooperativeName || OFFICIAL_COOP_NAME,
             appTitle: data.appTitle || OFFICIAL_APP_TITLE,
+            logoUrl: data.logoUrl || (data.logoDataUrl ? '' : DEFAULT_COOP_LOGO_URL),
           });
         }
       },
@@ -230,6 +232,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               ...d,
               cooperativeName: d.cooperativeName || OFFICIAL_COOP_NAME,
               appTitle: d.appTitle || OFFICIAL_APP_TITLE,
+              logoUrl: d.logoUrl || (d.logoDataUrl ? '' : DEFAULT_COOP_LOGO_URL),
               units: Array.isArray(d.units) && d.units.length > 0 ? d.units : DEFAULT_UNITS,
             });
           } else {

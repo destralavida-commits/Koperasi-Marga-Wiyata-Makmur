@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import {
+  DEFAULT_COOP_LOGO_URL,
   formatDateID,
   formatDateTimeID,
   OFFICIAL_APP_TITLE,
@@ -28,26 +29,31 @@ function triggerExcelDownload(buffer: ArrayBuffer, fileName: string) {
   URL.revokeObjectURL(url);
 }
 
+async function fetchImageAsBase64(url: string): Promise<string | null> {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  } catch {
+    return null;
+  }
+}
+
 async function resolveLogoBase64(settings?: AppSettings): Promise<string | null> {
-  if (!settings) return null;
-  if (settings.logoDataUrl && settings.logoDataUrl.startsWith('data:image/')) {
+  if (settings?.logoDataUrl && settings.logoDataUrl.startsWith('data:image/')) {
     return settings.logoDataUrl;
   }
-  if (settings.logoUrl) {
-    try {
-      const res = await fetch(settings.logoUrl);
-      const blob = await res.blob();
-      return await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = reject;
-        reader.readAsDataURL(blob);
-      });
-    } catch {
-      return null;
-    }
+  if (settings?.logoUrl) {
+    const custom = await fetchImageAsBase64(settings.logoUrl);
+    if (custom) return custom;
   }
-  return null;
+  return await fetchImageAsBase64(DEFAULT_COOP_LOGO_URL);
 }
 
 function styleTableSheet(

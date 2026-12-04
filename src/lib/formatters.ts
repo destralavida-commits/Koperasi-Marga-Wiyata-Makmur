@@ -9,6 +9,8 @@ export const OFFICIAL_APP_TITLE =
   'Sistem Informasi Manajemen Persediaan Gudang';
 export const OFFICIAL_FULL_IDENTITY =
   'Sistem Informasi Manajemen Persediaan Gudang Koperasi Marga Wiyata Makmur';
+export const DEFAULT_COOP_LOGO_URL =
+  '/assets/aistudio/Logo-Koperasi-Warna-PNG-www.dekopin.coop__a0306cb2.png';
 
 export const DEFAULT_UNITS = [
   'PCS',
