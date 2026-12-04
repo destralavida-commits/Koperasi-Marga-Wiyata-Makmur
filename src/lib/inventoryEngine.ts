@@ -14,6 +14,7 @@ import {
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { db, storage, OperationType, handleFirestoreError } from './firebase';
 import {
+  generateItemCode,
   makeSafeId,
   makeTransactionNumber,
   OFFICIAL_APP_TITLE,
@@ -290,6 +291,278 @@ export async function deleteUnusedItem(actor: ActorInfo, item: Item): Promise<vo
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export interface ExcelNewItemPayload {
+  code: string;
+  isAutoCode: boolean;
+  name: string;
+  categoryInputName: string;
+  matchedCategoryId?: string;
+  matchedCategoryName?: string;
+  suggestedCategoryPrefix: string;
+  brand?: string;
+  modelType?: string;
+  specifications?: string;
+  unit: string;
+  referencePrice: number;
+  minStock: number;
+  rackLocation?: string;
+  notes?: string;
+  isActive: boolean;
+}
+
+export interface ImportItemsBatchResult {
+  createdItemsCount: number;
+  skippedExistingCount: number;
+  createdCategoriesCount: number;
+  addedUnits: string[];
+}
+
+export async function importItemsFromExcelBatch(
+  actor: ActorInfo,
+  rows: ExcelNewItemPayload[],
+  opts?: { currentSettings?: AppSettings }
+): Promise<ImportItemsBatchResult> {
+  if (rows.length === 0) {
+    throw new Error('Tidak ada baris barang baru untuk disimpan.');
+  }
+
+  try {
+    // 1. Fresh read of categories & items to guarantee existing items are NEVER overwritten or duplicated
+    const [catSnap, itemSnap] = await Promise.all([
+      getDocs(query(collection(db, 'categories'), where('warehouseId', '==', 'MAIN_GUDANG'))),
+      getDocs(query(collection(db, 'items'), where('warehouseId', '==', 'MAIN_GUDANG'))),
+    ]);
+
+    const categoryMap = new Map<string, { id: string; name: string; codePrefix: string }>();
+    const existingPrefixes = new Set<string>();
+    catSnap.docs.forEach((d) => {
+      const data = d.data() as Category;
+      const entry = { id: d.id, name: data.name, codePrefix: data.codePrefix };
+      categoryMap.set(data.name.trim().toLowerCase(), entry);
+      categoryMap.set(data.codePrefix.trim().toUpperCase(), entry);
+      existingPrefixes.add(data.codePrefix.trim().toUpperCase());
+    });
+
+    const existingCodes = new Set<string>();
+    const existingSignatures = new Set<string>();
+    const makeSig = (name: string, catName: string, unit: string, brand: string, model: string) =>
+      [
+        name.trim().toLowerCase(),
+        catName.trim().toLowerCase(),
+        unit.trim().toUpperCase(),
+        brand.trim().toLowerCase(),
+        model.trim().toLowerCase(),
+      ].join('||');
+
+    itemSnap.docs.forEach((d) => {
+      const data = d.data() as Item;
+      existingCodes.add(data.code.trim().toUpperCase());
+      existingSignatures.add(
+        makeSig(data.name, data.categoryName, data.unit, data.brand || '', data.modelType || '')
+      );
+    });
+
+    // 2. Create any missing categories first (Firestore rules check exists(categories/$(categoryId)))
+    const pendingCategories: Array<{ id: string; name: string; codePrefix: string }> = [];
+    for (const r of rows) {
+      if (r.matchedCategoryId) continue;
+      const key = r.categoryInputName.trim().toLowerCase();
+      if (categoryMap.has(key)) continue;
+
+      let prefix = (r.suggestedCategoryPrefix || 'BRG').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+      if (prefix.length < 2) prefix = 'BRG';
+      let uniquePrefix = prefix;
+      let n = 2;
+      while (existingPrefixes.has(uniquePrefix)) {
+        const sfx = String(n);
+        uniquePrefix = prefix.slice(0, Math.max(2, 6 - sfx.length)) + sfx;
+        n++;
+      }
+      existingPrefixes.add(uniquePrefix);
+
+      const newCatId = makeSafeId('CAT');
+      const cleanName = cleanStr(r.categoryInputName, 100);
+      const entry = { id: newCatId, name: cleanName, codePrefix: uniquePrefix };
+      categoryMap.set(key, entry);
+      categoryMap.set(uniquePrefix, entry);
+      pendingCategories.push(entry);
+    }
+
+    for (let i = 0; i < pendingCategories.length; i += 400) {
+      const chunk = pendingCategories.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const c of chunk) {
+        batch.set(doc(db, 'categories', c.id), {
+          name: c.name,
+          codePrefix: c.codePrefix,
+          description: 'Dibuat otomatis saat impor barang dari Excel',
+          isActive: true,
+          warehouseId: 'MAIN_GUDANG',
+          createdByUid: actor.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      batch.set(
+        doc(db, 'audit_logs', makeSafeId('LOG')),
+        buildAuditPayload(
+          actor,
+          'TAMBAH_KATEGORI_EXCEL',
+          'category',
+          chunk[0].id,
+          `Menambah ${chunk.length} kategori otomatis dari impor Excel`
+        )
+      );
+      await batch.commit();
+    }
+
+    // 3. Prepare new items (skipping any existing code/identical item without modifying them)
+    const itemsToCreate: Array<{ id: string; payload: Record<string, unknown>; code: string; name: string }> = [];
+    let skippedExistingCount = 0;
+    const discoveredUnits = new Set<string>();
+
+    for (const r of rows) {
+      const catEntry =
+        (r.matchedCategoryId
+          ? {
+              id: r.matchedCategoryId,
+              name: r.matchedCategoryName || r.categoryInputName,
+              codePrefix: r.suggestedCategoryPrefix,
+            }
+          : undefined) ||
+        categoryMap.get(r.categoryInputName.trim().toLowerCase()) ||
+        categoryMap.get(r.categoryInputName.trim().toUpperCase());
+
+      if (!catEntry) continue;
+
+      const cleanUnit = cleanStr(r.unit, 30).toUpperCase() || 'PCS';
+      const sig = makeSig(r.name, catEntry.name, cleanUnit, r.brand || '', r.modelType || '');
+
+      let finalCode = cleanStr(r.code, 40).toUpperCase();
+      if (r.isAutoCode) {
+        if (existingSignatures.has(sig)) {
+          skippedExistingCount++;
+          continue;
+        }
+        if (!finalCode || existingCodes.has(finalCode)) {
+          finalCode = generateItemCode(catEntry.codePrefix || 'BRG', Array.from(existingCodes));
+        }
+      } else {
+        if (existingCodes.has(finalCode)) {
+          skippedExistingCount++;
+          continue;
+        }
+      }
+
+      existingCodes.add(finalCode);
+      existingSignatures.add(sig);
+      discoveredUnits.add(cleanUnit);
+
+      const itemId = makeSafeId('ITM');
+      itemsToCreate.push({
+        id: itemId,
+        code: finalCode,
+        name: cleanStr(r.name, 160),
+        payload: {
+          code: finalCode,
+          name: cleanStr(r.name, 160),
+          categoryId: catEntry.id,
+          categoryName: cleanStr(catEntry.name, 100),
+          brand: cleanStr(r.brand, 100),
+          modelType: cleanStr(r.modelType, 100),
+          specifications: cleanStr(r.specifications, 1000),
+          unit: cleanUnit,
+          referencePrice: Math.max(0, Number(r.referencePrice) || 0),
+          minStock: Math.max(0, Number(r.minStock) || 0),
+          rackLocation: cleanStr(r.rackLocation, 100),
+          photoUrl: '',
+          notes: cleanStr(r.notes, 500),
+          isActive: r.isActive,
+          currentStock: 0,
+          currentAvgCost: 0,
+          currentTotalValue: 0,
+          hasTransactions: false,
+          warehouseId: 'MAIN_GUDANG',
+          createdByUid: actor.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    // 4. Commit new items in Firestore-safe batches (max 400 per batch)
+    for (let i = 0; i < itemsToCreate.length; i += 400) {
+      const chunk = itemsToCreate.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        batch.set(doc(db, 'items', item.id), item.payload);
+      }
+      batch.set(
+        doc(db, 'audit_logs', makeSafeId('LOG')),
+        buildAuditPayload(
+          actor,
+          'IMPOR_BARANG_EXCEL',
+          'item',
+          makeSafeId('IMP'),
+          `Menambahkan ${chunk.length} barang baru dari file Excel tanpa mengubah data barang lama`,
+          {
+            afterData: {
+              jumlahDitambahkan: chunk.length,
+              contohKode: chunk.slice(0, 15).map((x) => `${x.code} (${x.name})`),
+            },
+          }
+        )
+      );
+      await batch.commit();
+    }
+
+    // 5. Register any newly used units into app settings if capacity permits (max 30)
+    const addedUnits: string[] = [];
+    if (opts?.currentSettings && itemsToCreate.length > 0) {
+      const existingUnitsUpper = opts.currentSettings.units.map((u) => u.trim().toUpperCase());
+      const missingUnits = Array.from(discoveredUnits).filter(
+        (u) => !existingUnitsUpper.includes(u)
+      );
+      if (missingUnits.length > 0 && existingUnitsUpper.length < 30) {
+        const mergedUnits = [...existingUnitsUpper, ...missingUnits].slice(0, 30);
+        const actuallyAdded = mergedUnits.slice(existingUnitsUpper.length);
+        if (actuallyAdded.length > 0) {
+          const s = opts.currentSettings;
+          await setDoc(doc(db, 'settings', 'app'), {
+            cooperativeName: cleanStr(s.cooperativeName, 160) || OFFICIAL_COOP_NAME,
+            address: cleanStr(s.address, 300),
+            phone: cleanStr(s.phone, 60),
+            logoUrl: cleanStr(s.logoUrl, 1500),
+            logoDataUrl: (s.logoDataUrl || '').slice(0, 290000),
+            appTitle: cleanStr(s.appTitle, 200) || OFFICIAL_APP_TITLE,
+            reportIdentity: cleanStr(s.reportIdentity, 250),
+            signerLeftTitle: cleanStr(s.signerLeftTitle, 100) || 'Pengelola Koperasi',
+            signerLeftName: cleanStr(s.signerLeftName, 120),
+            signerRightTitle: cleanStr(s.signerRightTitle, 100) || 'Petugas Gudang',
+            signerRightName: cleanStr(s.signerRightName, 120),
+            currencyFormat: cleanStr(s.currencyFormat || 'IDR', 20),
+            dateFormat: cleanStr(s.dateFormat || 'DD MMMM YYYY', 30),
+            units: mergedUnits,
+            lowStockAlertEnabled: Boolean(s.lowStockAlertEnabled),
+            updatedByUid: actor.uid,
+            updatedAt: serverTimestamp(),
+          });
+          addedUnits.push(...actuallyAdded);
+        }
+      }
+    }
+
+    return {
+      createdItemsCount: itemsToCreate.length,
+      skippedExistingCount,
+      createdCategoriesCount: pendingCategories.length,
+      addedUnits,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, 'items/excel_import');
   }
 }
 

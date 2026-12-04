@@ -7,6 +7,7 @@ import {
   Power,
   Trash2,
   FolderKanban,
+  FileSpreadsheet,
   X,
   ArrowUpDown,
 } from 'lucide-react';
@@ -28,6 +29,7 @@ import {
   updateItem,
 } from '../lib/inventoryEngine';
 import { Category, Item } from '../types/inventory';
+import { ItemExcelImportModal } from './ItemExcelImportModal';
 
 interface ItemsViewProps {
   openAddTrigger?: number;
@@ -51,6 +53,7 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
   const [editingItem, setEditingItem] = useState<Item | null>(null);
   const [detailItem, setDetailItem] = useState<Item | null>(null);
   const [catModalOpen, setCatModalOpen] = useState(false);
+  const [excelModalOpen, setExcelModalOpen] = useState(false);
 
   // Item form state
   const [formCode, setFormCode] = useState('');
@@ -348,6 +351,14 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
             >
               <FolderKanban className="w-4 h-4 text-[#2878C8]" />
               Kelola Kategori ({categories.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setExcelModalOpen(true)}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#18A6A0]/40 bg-[#18A6A0]/10 hover:bg-[#18A6A0]/20 text-xs sm:text-sm font-semibold text-[#142D50] transition-colors whitespace-nowrap"
+            >
+              <FileSpreadsheet className="w-4 h-4 text-[#18A6A0]" />
+              Tambah dari Excel
             </button>
             <button
               type="button"
@@ -1016,6 +1027,11 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
           </div>
         </div>
       )}
+      {/* Modal Impor Barang Baru dari Excel */}
+      <ItemExcelImportModal
+        isOpen={excelModalOpen}
+        onClose={() => setExcelModalOpen(false)}
+      />
     </div>
   );
 };

@@ -3,11 +3,13 @@ import {
   DEFAULT_COOP_LOGO_URL,
   formatDateID,
   formatDateTimeID,
+  generateItemCode,
   OFFICIAL_APP_TITLE,
   OFFICIAL_COOP_NAME,
 } from './formatters';
 import {
   AppSettings,
+  Category,
   InventoryMovement,
   Item,
   StockAdjustment,
@@ -642,4 +644,649 @@ export async function exportComprehensiveReportExcel(opts: {
 
   const buf = await wb.xlsx.writeBuffer();
   triggerExcelDownload(buf as ArrayBuffer, opts.fileName);
+}
+
+// =============================================================================
+// 4. Template & Impor Master Barang Baru dari Excel (Non-Destruktif)
+// =============================================================================
+function extractExcelCellString(val: ExcelJS.CellValue): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') return val.trim();
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val).trim();
+  if (val instanceof Date) return val.toISOString().slice(0, 10);
+  if (typeof val === 'object') {
+    if ('richText' in val && Array.isArray(val.richText)) {
+      return val.richText.map((r) => r.text || '').join('').trim();
+    }
+    if ('result' in val) {
+      return extractExcelCellString(val.result as ExcelJS.CellValue);
+    }
+    if ('text' in val && typeof val.text === 'string') {
+      return val.text.trim();
+    }
+  }
+  return String(val).trim();
+}
+
+function extractExcelCellNumber(val: ExcelJS.CellValue): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'object' && 'result' in val) {
+    return extractExcelCellNumber(val.result as ExcelJS.CellValue);
+  }
+  const str = extractExcelCellString(val)
+    .replace(/^rp\.?\s*/i, '')
+    .replace(/\s+/g, '');
+  if (!str) return null;
+  let normalized = str;
+  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(str)) {
+    normalized = str.replace(/\./g, '').replace(',', '.');
+  } else if (/^\d+(,\d+)$/.test(str)) {
+    normalized = str.replace(',', '.');
+  } else {
+    normalized = str.replace(/,/g, '');
+  }
+  const num = Number(normalized);
+  return Number.isFinite(num) ? num : null;
+}
+
+function deriveCategoryPrefix(categoryName: string, usedPrefixes: Set<string>): string {
+  const words = categoryName
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  let base = '';
+  if (words.length >= 2) {
+    base = words.map((w) => w[0]).join('').slice(0, 6);
+  } else if (words.length === 1) {
+    base = words[0].replace(/[AIUEO]/g, '').slice(0, 4) || words[0].slice(0, 4);
+  }
+  if (base.length < 2) {
+    base = (categoryName.toUpperCase().replace(/[^A-Z0-9]/g, '') + 'BRG').slice(0, 3);
+  }
+  base = base.slice(0, 6);
+
+  let candidate = base;
+  let counter = 2;
+  while (usedPrefixes.has(candidate)) {
+    const suffix = String(counter);
+    candidate = base.slice(0, Math.max(2, 6 - suffix.length)) + suffix;
+    counter++;
+  }
+  usedPrefixes.add(candidate);
+  return candidate;
+}
+
+export async function downloadItemImportTemplate(opts: {
+  categories: Category[];
+  units: string[];
+  items: Item[];
+  settings?: AppSettings;
+}): Promise<void> {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = OFFICIAL_COOP_NAME;
+  const logoBase64 = await resolveLogoBase64(opts.settings);
+  let logoId: number | undefined;
+  if (logoBase64) {
+    const ext = logoBase64.includes('image/jpeg') ? 'jpeg' : 'png';
+    logoId = wb.addImage({ base64: logoBase64, extension: ext });
+  }
+
+  // Sheet 1: Template Utama Tambah Barang
+  const ws = wb.addWorksheet('Template_Tambah_Barang', {
+    views: [{ state: 'frozen', ySplit: 5 }],
+  });
+
+  if (logoId !== undefined) {
+    ws.addImage(logoId, {
+      tl: { col: 0, row: 0 },
+      ext: { width: 44, height: 44 },
+    });
+  }
+
+  ws.mergeCells('B1:L1');
+  ws.getCell('B1').value = `TEMPLATE TAMBAH DATA BARANG BARU - ${OFFICIAL_COOP_NAME.toUpperCase()}`;
+  ws.getCell('B1').font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FF142D50' } };
+
+  ws.mergeCells('B2:L2');
+  ws.getCell('B2').value = opts.settings?.appTitle || OFFICIAL_APP_TITLE;
+  ws.getCell('B2').font = { name: 'Calibri', size: 10, color: { argb: 'FF475569' } };
+
+  ws.mergeCells('A4:L4');
+  ws.getCell('A4').value =
+    'Petunjuk: Isi data barang baru mulai baris ke-6. Kolom bertanda (*) wajib diisi. Kolom "Kode Barang" boleh dikosongkan agar dibuat otomatis oleh sistem. Barang yang kode/identitasnya sudah ada akan otomatis dilewati tanpa mengubah data lama.';
+  ws.getCell('A4').font = { name: 'Calibri', size: 9.5, italic: true, color: { argb: 'FF1E40AF' } };
+  ws.getCell('A4').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEFF6FF' } };
+  ws.getRow(4).height = 24;
+  ws.getCell('A4').alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+
+  const headers = [
+    'Kode Barang',
+    'Nama Barang *',
+    'Kategori Barang *',
+    'Merek',
+    'Tipe / Model',
+    'Spesifikasi Lengkap',
+    'Satuan *',
+    'Harga Referensi (Rp)',
+    'Stok Minimum',
+    'Lokasi Rak',
+    'Keterangan',
+    'Status',
+  ];
+
+  const headerRow = ws.getRow(5);
+  headerRow.values = headers;
+  headerRow.height = 26;
+  headerRow.eachCell((cell) => {
+    cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF142D50' } };
+    cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+    cell.border = {
+      top: { style: 'thin', color: { argb: 'FF142D50' } },
+      left: { style: 'thin', color: { argb: 'FF334155' } },
+      bottom: { style: 'thin', color: { argb: 'FF142D50' } },
+      right: { style: 'thin', color: { argb: 'FF334155' } },
+    };
+  });
+
+  const colWidths = [18, 32, 24, 18, 18, 34, 14, 20, 15, 18, 28, 13];
+  colWidths.forEach((w, idx) => {
+    ws.getColumn(idx + 1).width = w;
+  });
+
+  const activeCats = opts.categories.filter((c) => c.isActive);
+  const catNames = (activeCats.length > 0 ? activeCats : opts.categories).map((c) => c.name);
+  const unitList = opts.units.length > 0 ? opts.units : ['PCS', 'UNIT', 'BOX', 'DUS', 'PACK'];
+
+  // Style 200 entry rows (rows 6..205) + dropdown validations
+  for (let r = 6; r <= 205; r++) {
+    const row = ws.getRow(r);
+    row.height = 20;
+    for (let c = 1; c <= headers.length; c++) {
+      const cell = row.getCell(c);
+      cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF1E293B' } };
+      cell.border = {
+        top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+      };
+      if (c === 8) {
+        cell.numFmt = '#,##0';
+        cell.alignment = { vertical: 'middle', horizontal: 'right' };
+      } else if (c === 9) {
+        cell.numFmt = '#,##0.##';
+        cell.alignment = { vertical: 'middle', horizontal: 'right' };
+      } else {
+        cell.alignment = { vertical: 'middle', horizontal: 'left' };
+      }
+    }
+
+    if (catNames.length > 0) {
+      row.getCell(3).dataValidation = {
+        type: 'list',
+        allowBlank: true,
+        formulae: [`'Referensi_Kategori_Satuan'!$A$2:$A$${catNames.length + 1}`],
+        showErrorMessage: false,
+      };
+    }
+    row.getCell(7).dataValidation = {
+      type: 'list',
+      allowBlank: true,
+      formulae: [`'Referensi_Kategori_Satuan'!$D$2:$D$${unitList.length + 1}`],
+      showErrorMessage: false,
+    };
+    row.getCell(12).dataValidation = {
+      type: 'list',
+      allowBlank: true,
+      formulae: ['"AKTIF,NONAKTIF"'],
+      showErrorMessage: true,
+      errorStyle: 'warning',
+      errorTitle: 'Status Tidak Valid',
+      error: 'Pilih AKTIF atau NONAKTIF (atau kosongkan untuk default AKTIF).',
+    };
+  }
+
+  // Sheet 2: Referensi Kategori & Satuan + Panduan Kolom
+  const wsRef = wb.addWorksheet('Referensi_Kategori_Satuan');
+  const refHeader = wsRef.getRow(1);
+  refHeader.values = [
+    'Nama Kategori Terdaftar',
+    'Awalan Kode',
+    '',
+    'Satuan Terdaftar',
+    '',
+    'Nama Kolom Template',
+    'Aturan & Contoh Pengisian',
+  ];
+  refHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+  [1, 2, 4, 6, 7].forEach((cIdx) => {
+    refHeader.getCell(cIdx).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF142D50' } };
+  });
+
+  const catSource = activeCats.length > 0 ? activeCats : opts.categories;
+  const guideRows: [string, string][] = [
+    ['Kode Barang', 'Opsional. Kosongkan untuk dibuat otomatis oleh sistem (contoh: ATK-0001).'],
+    ['Nama Barang *', 'Wajib diisi, minimal 2 karakter (contoh: Kertas HVS A4 80 Gram).'],
+    ['Kategori Barang *', 'Wajib diisi sesuai daftar kategori atau tulis nama kategori baru.'],
+    ['Merek', 'Opsional (contoh: Sinar Dunia).'],
+    ['Tipe / Model', 'Opsional (contoh: A4 80gsm).'],
+    ['Spesifikasi Lengkap', 'Opsional (ukuran, berat, warna, atau detail teknis barang).'],
+    ['Satuan *', 'Wajib diisi (contoh: PCS, RIM, BOX, UNIT, DUS).'],
+    ['Harga Referensi (Rp)', 'Opsional, isi angka tanpa titik/huruf (default: 0).'],
+    ['Stok Minimum', 'Opsional, isi angka batas minimum stok (default: 5).'],
+    ['Lokasi Rak', 'Opsional (contoh: Rak A-02).'],
+    ['Keterangan', 'Opsional catatan tambahan barang.'],
+    ['Status', 'Opsional: AKTIF atau NONAKTIF (kosong = otomatis AKTIF).'],
+  ];
+
+  const maxRefRows = Math.max(catSource.length, unitList.length, guideRows.length);
+  for (let i = 0; i < maxRefRows; i++) {
+    const row = wsRef.getRow(i + 2);
+    const cat = catSource[i];
+    const unit = unitList[i];
+    const guide = guideRows[i];
+    if (cat) {
+      row.getCell(1).value = cat.name;
+      row.getCell(2).value = cat.codePrefix;
+    }
+    if (unit) {
+      row.getCell(4).value = unit;
+    }
+    if (guide) {
+      row.getCell(6).value = guide[0];
+      row.getCell(7).value = guide[1];
+    }
+  }
+  [28, 16, 4, 20, 4, 24, 58].forEach((w, i) => {
+    wsRef.getColumn(i + 1).width = w;
+  });
+
+  // Sheet 3: Daftar Barang Sudah Terdaftar (Referensi Read-Only)
+  const wsExisting = wb.addWorksheet('Barang_Sudah_Terdaftar');
+  wsExisting.addRow(['REFERENSI BARANG YANG SUDAH TERDAFTAR DI SISTEM (TIDAK DIUBAH SAAT IMPOR)']).font = {
+    bold: true,
+    size: 11,
+    color: { argb: 'FF142D50' },
+  };
+  const exHeader = wsExisting.addRow([
+    'Kode Barang',
+    'Nama Barang',
+    'Kategori',
+    'Satuan',
+    'Merek',
+    'Tipe / Model',
+    'Lokasi Rak',
+    'Status',
+  ]);
+  exHeader.eachCell((cell) => {
+    cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF142D50' } };
+  });
+  opts.items.forEach((it) => {
+    wsExisting.addRow([
+      it.code,
+      it.name,
+      it.categoryName,
+      it.unit,
+      it.brand || '-',
+      it.modelType || '-',
+      it.rackLocation || '-',
+      it.isActive ? 'AKTIF' : 'NONAKTIF',
+    ]);
+  });
+  [18, 34, 24, 12, 18, 18, 18, 14].forEach((w, i) => {
+    wsExisting.getColumn(i + 1).width = w;
+  });
+
+  const buf = await wb.xlsx.writeBuffer();
+  triggerExcelDownload(buf as ArrayBuffer, 'Template_Tambah_Barang_Koperasi_Marga_Wiyata_Makmur.xlsx');
+}
+
+export type ParsedItemImportStatus = 'NEW' | 'SKIP_EXISTS' | 'ERROR';
+
+export interface ParsedItemImportRow {
+  rowNumber: number;
+  rawCode: string;
+  resolvedCode: string;
+  isAutoCode: boolean;
+  name: string;
+  categoryInput: string;
+  matchedCategoryId?: string;
+  resolvedCategoryName: string;
+  willCreateCategory: boolean;
+  suggestedCategoryPrefix: string;
+  brand: string;
+  modelType: string;
+  specifications: string;
+  unit: string;
+  isNewUnit: boolean;
+  referencePrice: number;
+  minStock: number;
+  rackLocation: string;
+  notes: string;
+  isActive: boolean;
+  status: ParsedItemImportStatus;
+  messages: string[];
+  matchedExistingItem?: Item;
+}
+
+export async function parseItemImportExcel(
+  file: File,
+  existingItems: Item[],
+  existingCategories: Category[],
+  registeredUnits: string[],
+  opts: { autoCreateCategory: boolean }
+): Promise<ParsedItemImportRow[]> {
+  const wb = new ExcelJS.Workbook();
+  const arrayBuffer = await file.arrayBuffer();
+  await wb.xlsx.load(arrayBuffer);
+
+  const ws = wb.worksheets[0];
+  if (!ws) throw new Error('File Excel tidak memiliki lembar kerja (sheet).');
+
+  let headerRowIdx = 5;
+  let foundHeader = false;
+  const colMap: Record<string, number> = {};
+
+  const normalizeHeader = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/\*/g, '')
+      .replace(/\(.*?\)/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  for (let r = 1; r <= Math.min(12, ws.rowCount); r++) {
+    const row = ws.getRow(r);
+    const rowTexts: string[] = [];
+    for (let c = 1; c <= 20; c++) {
+      rowTexts.push(normalizeHeader(extractExcelCellString(row.getCell(c).value)));
+    }
+    const hasName = rowTexts.some((t) => t === 'nama barang' || t === 'nama');
+    const hasCatOrUnit = rowTexts.some(
+      (t) => t === 'kategori barang' || t === 'kategori' || t === 'satuan' || t === 'kode barang'
+    );
+    if (hasName && hasCatOrUnit) {
+      headerRowIdx = r;
+      foundHeader = true;
+      rowTexts.forEach((t, idx) => {
+        if (!t) return;
+        const colNum = idx + 1;
+        if (t === 'kode barang' || t === 'kode') colMap.code = colNum;
+        else if (t === 'nama barang' || t === 'nama') colMap.name = colNum;
+        else if (t === 'kategori barang' || t === 'kategori') colMap.category = colNum;
+        else if (t === 'merek' || t === 'merk') colMap.brand = colNum;
+        else if (t === 'tipe / model' || t === 'tipe' || t === 'model') colMap.modelType = colNum;
+        else if (t === 'spesifikasi lengkap' || t === 'spesifikasi') colMap.specifications = colNum;
+        else if (t === 'satuan' || t === 'unit') colMap.unit = colNum;
+        else if (t.includes('harga')) colMap.referencePrice = colNum;
+        else if (t.includes('stok min') || t === 'min stok') colMap.minStock = colNum;
+        else if (t.includes('lokasi') || t.includes('rak')) colMap.rackLocation = colNum;
+        else if (t === 'keterangan' || t === 'catatan') colMap.notes = colNum;
+        else if (t === 'status' || t === 'status aktif') colMap.status = colNum;
+      });
+      break;
+    }
+  }
+
+  if (!foundHeader) {
+    throw new Error(
+      'Format kolom Excel tidak dikenali. Pastikan menggunakan Template Tambah Barang resmi atau sertakan kolom "Nama Barang", "Kategori Barang", dan "Satuan".'
+    );
+  }
+
+  const existingByCode = new Map<string, Item>();
+  const existingBySignature = new Map<string, Item>();
+  const usedCodes = new Set<string>();
+
+  const buildSignature = (
+    name: string,
+    catName: string,
+    unit: string,
+    brand: string,
+    modelType: string
+  ) =>
+    [
+      name.trim().toLowerCase(),
+      catName.trim().toLowerCase(),
+      unit.trim().toUpperCase(),
+      brand.trim().toLowerCase(),
+      modelType.trim().toLowerCase(),
+    ].join('||');
+
+  existingItems.forEach((it) => {
+    const upCode = it.code.trim().toUpperCase();
+    existingByCode.set(upCode, it);
+    usedCodes.add(upCode);
+    existingBySignature.set(
+      buildSignature(it.name, it.categoryName, it.unit, it.brand || '', it.modelType || ''),
+      it
+    );
+  });
+
+  const catByKey = new Map<string, Category>();
+  const usedPrefixes = new Set<string>();
+  existingCategories.forEach((c) => {
+    catByKey.set(c.name.trim().toLowerCase(), c);
+    catByKey.set(c.codePrefix.trim().toUpperCase(), c);
+    usedPrefixes.add(c.codePrefix.trim().toUpperCase());
+  });
+
+  const queuedNewCategories = new Map<string, { name: string; prefix: string }>();
+  const registeredUnitSet = new Set(registeredUnits.map((u) => u.trim().toUpperCase()));
+  const seenCodesInFile = new Map<string, number>();
+  const seenSignaturesInFile = new Map<string, number>();
+
+  const getVal = (row: ExcelJS.Row, key: string, fallbackCol: number) => {
+    const col = colMap[key] ?? fallbackCol;
+    return row.getCell(col).value;
+  };
+
+  const results: ParsedItemImportRow[] = [];
+
+  for (let rowNumber = headerRowIdx + 1; rowNumber <= ws.rowCount; rowNumber++) {
+    const row = ws.getRow(rowNumber);
+
+    const rawCode = extractExcelCellString(getVal(row, 'code', 1)).toUpperCase();
+    const name = extractExcelCellString(getVal(row, 'name', 2));
+    const categoryInput = extractExcelCellString(getVal(row, 'category', 3));
+    const brand = extractExcelCellString(getVal(row, 'brand', 4));
+    const modelType = extractExcelCellString(getVal(row, 'modelType', 5));
+    const specifications = extractExcelCellString(getVal(row, 'specifications', 6));
+    const unit = extractExcelCellString(getVal(row, 'unit', 7)).toUpperCase();
+    const rawPriceVal = getVal(row, 'referencePrice', 8);
+    const rawMinStockVal = getVal(row, 'minStock', 9);
+    const rackLocation = extractExcelCellString(getVal(row, 'rackLocation', 10));
+    const notes = extractExcelCellString(getVal(row, 'notes', 11));
+    const rawStatus = extractExcelCellString(getVal(row, 'status', 12)).toUpperCase();
+
+    // Skip blank template rows
+    if (
+      !rawCode &&
+      !name &&
+      !categoryInput &&
+      !brand &&
+      !modelType &&
+      !specifications &&
+      !unit &&
+      !rackLocation &&
+      !notes
+    ) {
+      continue;
+    }
+
+    const messages: string[] = [];
+    let isSkipExists = false;
+    let matchedExistingItem: Item | undefined;
+
+    const parsedPrice = extractExcelCellNumber(rawPriceVal);
+    const parsedMinStock = extractExcelCellNumber(rawMinStockVal);
+    const priceStr = extractExcelCellString(rawPriceVal);
+    const minStockStr = extractExcelCellString(rawMinStockVal);
+
+    const referencePrice = parsedPrice ?? 0;
+    const minStock = parsedMinStock ?? 5;
+
+    if (priceStr && parsedPrice === null) {
+      messages.push('Harga Referensi harus berupa angka');
+    } else if (referencePrice < 0) {
+      messages.push('Harga Referensi tidak boleh negatif');
+    }
+
+    if (minStockStr && parsedMinStock === null) {
+      messages.push('Stok Minimum harus berupa angka');
+    } else if (minStock < 0) {
+      messages.push('Stok Minimum tidak boleh negatif');
+    }
+
+    let isActive = true;
+    if (!rawStatus || rawStatus === 'AKTIF' || rawStatus === 'ACTIVE' || rawStatus === 'YA' || rawStatus === 'TRUE') {
+      isActive = true;
+    } else if (rawStatus === 'NONAKTIF' || rawStatus === 'NON AKTIF' || rawStatus === 'INACTIVE' || rawStatus === 'TIDAK' || rawStatus === 'FALSE') {
+      isActive = false;
+    } else {
+      messages.push('Status harus AKTIF atau NONAKTIF');
+    }
+
+    if (!name || name.length < 2) {
+      messages.push('Nama barang wajib diisi (minimal 2 karakter)');
+    } else if (name.length > 160) {
+      messages.push('Nama barang maksimal 160 karakter');
+    }
+
+    if (!unit) {
+      messages.push('Satuan barang wajib diisi');
+    } else if (unit.length > 30) {
+      messages.push('Satuan maksimal 30 karakter');
+    }
+
+    let matchedCat: Category | undefined;
+    let resolvedCategoryName = categoryInput;
+    let willCreateCategory = false;
+    let suggestedCategoryPrefix = '';
+
+    if (!categoryInput || categoryInput.length < 2) {
+      messages.push('Kategori barang wajib diisi (minimal 2 karakter)');
+    } else {
+      matchedCat =
+        catByKey.get(categoryInput.toLowerCase()) ||
+        catByKey.get(categoryInput.toUpperCase());
+
+      if (matchedCat) {
+        resolvedCategoryName = matchedCat.name;
+        suggestedCategoryPrefix = matchedCat.codePrefix;
+      } else {
+        const queued = queuedNewCategories.get(categoryInput.toLowerCase());
+        if (queued) {
+          resolvedCategoryName = queued.name;
+          suggestedCategoryPrefix = queued.prefix;
+          willCreateCategory = opts.autoCreateCategory;
+          if (!opts.autoCreateCategory) {
+            messages.push(`Kategori "${categoryInput}" belum terdaftar`);
+          }
+        } else if (opts.autoCreateCategory) {
+          const cleanCatName = categoryInput.slice(0, 100);
+          const prefix = deriveCategoryPrefix(cleanCatName, usedPrefixes);
+          queuedNewCategories.set(cleanCatName.toLowerCase(), { name: cleanCatName, prefix });
+          resolvedCategoryName = cleanCatName;
+          suggestedCategoryPrefix = prefix;
+          willCreateCategory = true;
+        } else {
+          messages.push(`Kategori "${categoryInput}" belum terdaftar di aplikasi`);
+        }
+      }
+    }
+
+    // Existing Item Non-Destructive Guard
+    if (rawCode) {
+      if (rawCode.length < 2 || rawCode.length > 40) {
+        messages.push('Kode barang harus 2-40 karakter');
+      }
+      const existingCodeMatch = existingByCode.get(rawCode);
+      if (existingCodeMatch) {
+        isSkipExists = true;
+        matchedExistingItem = existingCodeMatch;
+        messages.push(
+          `Kode "${rawCode}" sudah terdaftar (${existingCodeMatch.name}) — dilewati tanpa mengubah data lama`
+        );
+      } else {
+        const prevRow = seenCodesInFile.get(rawCode);
+        if (prevRow) {
+          messages.push(`Duplikat kode barang dengan baris ${prevRow}`);
+        } else {
+          seenCodesInFile.set(rawCode, rowNumber);
+        }
+      }
+    } else if (name && resolvedCategoryName && unit) {
+      const sig = buildSignature(name, resolvedCategoryName, unit, brand, modelType);
+      const existingSigMatch = existingBySignature.get(sig);
+      if (existingSigMatch) {
+        isSkipExists = true;
+        matchedExistingItem = existingSigMatch;
+        messages.push(
+          `Barang identik sudah terdaftar (${existingSigMatch.code}) — dilewati tanpa mengubah data lama`
+        );
+      }
+    }
+
+    if (!isSkipExists && name && resolvedCategoryName && unit) {
+      const sig = buildSignature(name, resolvedCategoryName, unit, brand, modelType);
+      const prevSigRow = seenSignaturesInFile.get(sig);
+      if (prevSigRow) {
+        messages.push(`Duplikat barang yang sama dengan baris ${prevSigRow}`);
+      } else {
+        seenSignaturesInFile.set(sig, rowNumber);
+      }
+    }
+
+    let status: ParsedItemImportStatus = 'NEW';
+    if (isSkipExists) {
+      status = 'SKIP_EXISTS';
+    } else if (messages.length > 0) {
+      status = 'ERROR';
+    }
+
+    let resolvedCode = rawCode;
+    let isAutoCode = false;
+    if (!rawCode && status === 'NEW') {
+      resolvedCode = generateItemCode(suggestedCategoryPrefix || 'BRG', Array.from(usedCodes));
+      usedCodes.add(resolvedCode.toUpperCase());
+      isAutoCode = true;
+    } else if (rawCode && status === 'NEW') {
+      usedCodes.add(rawCode.toUpperCase());
+    }
+
+    results.push({
+      rowNumber,
+      rawCode,
+      resolvedCode,
+      isAutoCode,
+      name,
+      categoryInput,
+      matchedCategoryId: matchedCat?.id,
+      resolvedCategoryName,
+      willCreateCategory,
+      suggestedCategoryPrefix,
+      brand,
+      modelType,
+      specifications,
+      unit,
+      isNewUnit: Boolean(unit && !registeredUnitSet.has(unit)),
+      referencePrice,
+      minStock,
+      rackLocation,
+      notes,
+      isActive,
+      status,
+      messages,
+      matchedExistingItem,
+    });
+  }
+
+  return results;
 }
