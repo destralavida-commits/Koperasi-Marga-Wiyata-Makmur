@@ -1,0 +1,6 @@
+{
+  "name": "Sistem Informasi Manajemen Persediaan Gudang Koperasi Marga Wiyata Makmur",
+  "description": "Sistem Informasi Manajemen Persediaan Gudang internal Koperasi Marga Wiyata Makmur untuk pendataan barang, stok awal, barang masuk, barang keluar, penyesuaian stok, riwayat transaksi, serta laporan resmi PDF dan Excel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

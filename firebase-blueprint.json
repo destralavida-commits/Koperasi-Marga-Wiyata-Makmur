@@ -1,0 +1,382 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Pengguna sistem gudang Koperasi Marga Wiyata Makmur dengan hak akses ADMIN atau PETUGAS.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "username": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["ADMIN", "PETUGAS"] },
+        "isActive": { "type": "boolean" },
+        "phone": { "type": "string", "maxLength": 40 },
+        "position": { "type": "string", "maxLength": 100 },
+        "warehouseId": { "type": "string", "enum": ["MAIN_GUDANG"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "username", "fullName", "role", "isActive", "warehouseId", "createdAt", "updatedAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Kategori master barang gudang koperasi.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "codePrefix": { "type": "string", "minLength": 2, "maxLength": 10 },
+        "description": { "type": "string", "maxLength": 300 },
+        "isActive": { "type": "boolean" },
+        "warehouseId": { "type": "string", "enum": ["MAIN_GUDANG"] },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "codePrefix", "isActive", "warehouseId", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "Item": {
+      "title": "Item",
+      "description": "Master data barang persediaan gudang koperasi.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "categoryName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "brand": { "type": "string", "maxLength": 100 },
+        "modelType": { "type": "string", "maxLength": 100 },
+        "specifications": { "type": "string", "maxLength": 1000 },
+        "unit": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "referencePrice": { "type": "number" },
+        "minStock": { "type": "number" },
+        "rackLocation": { "type": "string", "maxLength": 100 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "isActive": { "type": "boolean" },
+        "currentStock": { "type": "number" },
+        "currentAvgCost": { "type": "number" },
+        "currentTotalValue": { "type": "number" },
+        "hasTransactions": { "type": "boolean" },
+        "initialStockPeriod": { "type": "string", "maxLength": 20 },
+        "warehouseId": { "type": "string", "enum": ["MAIN_GUDANG"] },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "code",
+        "name",
+        "categoryId",
+        "categoryName",
+        "unit",
+        "referencePrice",
+        "minStock",
+        "isActive",
+        "currentStock",
+        "currentAvgCost",
+        "currentTotalValue",
+        "hasTransactions",
+        "warehouseId",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Header transaksi persediaan gudang (stok awal, barang masuk, barang keluar, penyesuaian, pembatalan).",
+      "type": "object",
+      "properties": {
+        "transactionNumber": { "type": "string", "minLength": 3, "maxLength": 60 },
+        "type": { "type": "string", "enum": ["STOK_AWAL", "BARANG_MASUK", "BARANG_KELUAR", "PENYESUAIAN", "PEMBATALAN"] },
+        "transactionDate": { "type": "string", "minLength": 10, "maxLength": 25 },
+        "supplierOrUnit": { "type": "string", "maxLength": 160 },
+        "recipientName": { "type": "string", "maxLength": 120 },
+        "purpose": { "type": "string", "maxLength": 200 },
+        "referenceNumber": { "type": "string", "maxLength": 80 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "totalQuantity": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "itemCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["SELESAI", "DIBATALKAN"] },
+        "reversedByTransactionId": { "type": "string", "maxLength": 128 },
+        "reversalOfTransactionId": { "type": "string", "maxLength": 128 },
+        "reversalReason": { "type": "string", "maxLength": 400 },
+        "warehouseId": { "type": "string", "enum": ["MAIN_GUDANG"] },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "transactionNumber",
+        "type",
+        "transactionDate",
+        "totalQuantity",
+        "totalAmount",
+        "itemCount",
+        "status",
+        "warehouseId",
+        "createdByUid",
+        "createdByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TransactionDetail": {
+      "title": "TransactionDetail",
+      "description": "Detail baris barang pada setiap transaksi persediaan.",
+      "type": "object",
+      "properties": {
+        "transactionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "transactionNumber": { "type": "string", "minLength": 3, "maxLength": 60 },
+        "transactionType": { "type": "string", "enum": ["STOK_AWAL", "BARANG_MASUK", "BARANG_KELUAR", "PENYESUAIAN", "PEMBATALAN"] },
+        "transactionDate": { "type": "string", "minLength": 10, "maxLength": 25 },
+        "itemId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "itemCode": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "itemName": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "unit": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "quantity": { "type": "number" },
+        "unitPrice": { "type": "number" },
+        "totalPrice": { "type": "number" },
+        "stockBefore": { "type": "number" },
+        "stockAfter": { "type": "number" },
+        "avgCostBefore": { "type": "number" },
+        "avgCostAfter": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 400 },
+        "warehouseId": { "type": "string", "enum": ["MAIN_GUDANG"] },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "transactionId",
+        "transactionNumber",
+        "transactionType",
+        "transactionDate",
+        "itemId",
+        "itemCode",
+        "itemName",
+        "unit",
+        "quantity",
+        "unitPrice",
+        "totalPrice",
+        "stockBefore",
+        "stockAfter",
+        "avgCostBefore",
+        "avgCostAfter",
+        "warehouseId",
+        "createdByUid",
+        "createdAt"
+      ]
+    },
+    "InventoryMovement": {
+      "title": "InventoryMovement",
+      "description": "Buku besar pergerakan stok barang yang bersifat permanen sebagai sumber perhitungan historis.",
+      "type": "object",
+      "properties": {
+        "transactionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "transactionNumber": { "type": "string", "minLength": 3, "maxLength": 60 },
+        "movementType": { "type": "string", "enum": ["STOK_AWAL", "MASUK", "KELUAR", "PENYESUAIAN_TAMBAH", "PENYESUAIAN_KURANG", "KOREKSI_MASUK", "KOREKSI_KELUAR"] },
+        "movementDate": { "type": "string", "minLength": 10, "maxLength": 25 },
+        "sequence": { "type": "number" },
+        "itemId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "itemCode": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "itemName": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "categoryName": { "type": "string", "maxLength": 100 },
+        "unit": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "quantityChange": { "type": "number" },
+        "quantityAbs": { "type": "number" },
+        "unitCost": { "type": "number" },
+        "totalCost": { "type": "number" },
+        "stockBefore": { "type": "number" },
+        "stockAfter": { "type": "number" },
+        "avgCostBefore": { "type": "number" },
+        "avgCostAfter": { "type": "number" },
+        "valueBefore": { "type": "number" },
+        "valueAfter": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 400 },
+        "warehouseId": { "type": "string", "enum": ["MAIN_GUDANG"] },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "transactionId",
+        "transactionNumber",
+        "movementType",
+        "movementDate",
+        "sequence",
+        "itemId",
+        "itemCode",
+        "itemName",
+        "unit",
+        "quantityChange",
+        "quantityAbs",
+        "unitCost",
+        "totalCost",
+        "stockBefore",
+        "stockAfter",
+        "avgCostBefore",
+        "avgCostAfter",
+        "valueBefore",
+        "valueAfter",
+        "warehouseId",
+        "createdByUid",
+        "createdByName",
+        "createdAt"
+      ]
+    },
+    "StockAdjustment": {
+      "title": "StockAdjustment",
+      "description": "Catatan penyesuaian stok antara stok sistem dan stok fisik aktual dengan persetujuan admin.",
+      "type": "object",
+      "properties": {
+        "adjustmentNumber": { "type": "string", "minLength": 3, "maxLength": 60 },
+        "transactionId": { "type": "string", "maxLength": 128 },
+        "adjustmentDate": { "type": "string", "minLength": 10, "maxLength": 25 },
+        "itemId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "itemCode": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "itemName": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "unit": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "systemStock": { "type": "number" },
+        "actualStock": { "type": "number" },
+        "difference": { "type": "number" },
+        "adjustmentType": { "type": "string", "enum": ["PENAMBAHAN", "PENGURANGAN"] },
+        "reason": { "type": "string", "minLength": 5, "maxLength": 500 },
+        "unitValueUsed": { "type": "number" },
+        "totalValueImpact": { "type": "number" },
+        "officerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "officerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "approvalStatus": { "type": "string", "enum": ["MENUNGGU", "DISETUJUI", "DITOLAK"] },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "approvedByName": { "type": "string", "maxLength": 120 },
+        "approvedAt": { "type": "string", "format": "date-time" },
+        "warehouseId": { "type": "string", "enum": ["MAIN_GUDANG"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "adjustmentNumber",
+        "adjustmentDate",
+        "itemId",
+        "itemCode",
+        "itemName",
+        "unit",
+        "systemStock",
+        "actualStock",
+        "difference",
+        "adjustmentType",
+        "reason",
+        "unitValueUsed",
+        "totalValueImpact",
+        "officerUid",
+        "officerName",
+        "approvalStatus",
+        "warehouseId",
+        "createdAt"
+      ]
+    },
+    "Settings": {
+      "title": "Settings",
+      "description": "Pengaturan aplikasi, identitas koperasi, logo resmi, penandatangan, dan satuan.",
+      "type": "object",
+      "properties": {
+        "cooperativeName": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "address": { "type": "string", "maxLength": 300 },
+        "phone": { "type": "string", "maxLength": 60 },
+        "logoUrl": { "type": "string", "maxLength": 1500 },
+        "logoDataUrl": { "type": "string", "maxLength": 300000 },
+        "appTitle": { "type": "string", "minLength": 5, "maxLength": 200 },
+        "reportIdentity": { "type": "string", "maxLength": 250 },
+        "signerLeftTitle": { "type": "string", "maxLength": 100 },
+        "signerLeftName": { "type": "string", "maxLength": 120 },
+        "signerRightTitle": { "type": "string", "maxLength": 100 },
+        "signerRightName": { "type": "string", "maxLength": 120 },
+        "currencyFormat": { "type": "string", "maxLength": 20 },
+        "dateFormat": { "type": "string", "maxLength": 30 },
+        "units": { "type": "array" },
+        "lowStockAlertEnabled": { "type": "boolean" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "cooperativeName",
+        "appTitle",
+        "signerLeftTitle",
+        "signerRightTitle",
+        "units",
+        "lowStockAlertEnabled",
+        "updatedByUid",
+        "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Catatan jejak audit perubahan data penting sistem gudang.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "entityType": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 3, "maxLength": 300 },
+        "beforeData": { "type": "string", "maxLength": 4000 },
+        "afterData": { "type": "string", "maxLength": 4000 },
+        "reason": { "type": "string", "maxLength": 400 },
+        "warehouseId": { "type": "string", "enum": ["MAIN_GUDANG"] },
+        "performedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "performedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "performedByRole": { "type": "string", "enum": ["ADMIN", "PETUGAS"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "action",
+        "entityType",
+        "entityId",
+        "summary",
+        "warehouseId",
+        "performedByUid",
+        "performedByName",
+        "performedByRole",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Profil pengguna dan peran akses (ADMIN / PETUGAS)."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Daftar kategori barang gudang."
+    },
+    "/items/{itemId}": {
+      "schema": { "$ref": "#/entities/Item" },
+      "description": "Master data barang dan posisi stok terkini."
+    },
+    "/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Header transaksi persediaan gudang."
+    },
+    "/transaction_details/{detailId}": {
+      "schema": { "$ref": "#/entities/TransactionDetail" },
+      "description": "Rincian barang pada tiap transaksi."
+    },
+    "/inventory_movements/{movementId}": {
+      "schema": { "$ref": "#/entities/InventoryMovement" },
+      "description": "Buku besar pergerakan stok permanen."
+    },
+    "/stock_adjustments/{adjustmentId}": {
+      "schema": { "$ref": "#/entities/StockAdjustment" },
+      "description": "Dokumen penyesuaian stok fisik dan persetujuan admin."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/Settings" },
+      "description": "Konfigurasi resmi Koperasi Marga Wiyata Makmur."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Rekam jejak audit seluruh perubahan penting."
+    }
+  }
+}

@@ -1,0 +1,587 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Primitives & Helpers
+    // =========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() && request.auth.token.email == 'destra.lavida@gmail.com';
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return isBootstrappedAdmin() || (isSignedIn() && userDocExists() && userDoc().isActive == true);
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (isActiveUser() && userDoc().role == 'ADMIN');
+    }
+
+    function isStaffOrAdmin() {
+      return isAdmin() || (isActiveUser() && (userDoc().role == 'PETUGAS' || userDoc().role == 'ADMIN'));
+    }
+
+    // =========================================================================
+    // Validation Blueprints (Anti-Update-Gap)
+    // =========================================================================
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'username', 'fullName', 'role', 'isActive', 'warehouseId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'username', 'fullName', 'role', 'isActive', 'phone', 'position', 'warehouseId', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.username is string && data.username.size() >= 2 && data.username.size() <= 60
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.role in ['ADMIN', 'PETUGAS']
+        && data.isActive is bool
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
+        && (!('position' in data) || (data.position is string && data.position.size() <= 100))
+        && data.warehouseId == 'MAIN_GUDANG'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['name', 'codePrefix', 'isActive', 'warehouseId', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'codePrefix', 'description', 'isActive', 'warehouseId', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.codePrefix is string && data.codePrefix.size() >= 2 && data.codePrefix.size() <= 10
+        && (!('description' in data) || (data.description is string && data.description.size() <= 300))
+        && data.isActive is bool
+        && data.warehouseId == 'MAIN_GUDANG'
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidItem(data) {
+      return data.keys().hasAll([
+          'code', 'name', 'categoryId', 'categoryName', 'unit',
+          'referencePrice', 'minStock', 'isActive',
+          'currentStock', 'currentAvgCost', 'currentTotalValue', 'hasTransactions',
+          'warehouseId', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'code', 'name', 'categoryId', 'categoryName', 'brand', 'modelType', 'specifications',
+          'unit', 'referencePrice', 'minStock', 'rackLocation', 'photoUrl', 'notes', 'isActive',
+          'currentStock', 'currentAvgCost', 'currentTotalValue', 'hasTransactions', 'initialStockPeriod',
+          'warehouseId', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 40
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 160
+        && isValidId(data.categoryId)
+        && data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 100
+        && (!('brand' in data) || (data.brand is string && data.brand.size() <= 100))
+        && (!('modelType' in data) || (data.modelType is string && data.modelType.size() <= 100))
+        && (!('specifications' in data) || (data.specifications is string && data.specifications.size() <= 1000))
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 30
+        && data.referencePrice is number && data.referencePrice >= 0
+        && data.minStock is number && data.minStock >= 0
+        && (!('rackLocation' in data) || (data.rackLocation is string && data.rackLocation.size() <= 100))
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 1000))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && data.isActive is bool
+        && data.currentStock is number && data.currentStock >= 0
+        && data.currentAvgCost is number && data.currentAvgCost >= 0
+        && data.currentTotalValue is number && data.currentTotalValue >= 0
+        && data.hasTransactions is bool
+        && (!('initialStockPeriod' in data) || (data.initialStockPeriod is string && data.initialStockPeriod.size() <= 20))
+        && data.warehouseId == 'MAIN_GUDANG'
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll([
+          'transactionNumber', 'type', 'transactionDate', 'totalQuantity', 'totalAmount',
+          'itemCount', 'status', 'warehouseId', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'transactionNumber', 'type', 'transactionDate', 'supplierOrUnit', 'recipientName',
+          'purpose', 'referenceNumber', 'notes', 'totalQuantity', 'totalAmount', 'itemCount',
+          'status', 'reversedByTransactionId', 'reversalOfTransactionId', 'reversalReason',
+          'warehouseId', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.transactionNumber is string && data.transactionNumber.size() >= 3 && data.transactionNumber.size() <= 60
+        && data.type in ['STOK_AWAL', 'BARANG_MASUK', 'BARANG_KELUAR', 'PENYESUAIAN', 'PEMBATALAN']
+        && data.transactionDate is string && data.transactionDate.size() >= 10 && data.transactionDate.size() <= 25
+        && (!('supplierOrUnit' in data) || (data.supplierOrUnit is string && data.supplierOrUnit.size() <= 160))
+        && (!('recipientName' in data) || (data.recipientName is string && data.recipientName.size() <= 120))
+        && (!('purpose' in data) || (data.purpose is string && data.purpose.size() <= 200))
+        && (!('referenceNumber' in data) || (data.referenceNumber is string && data.referenceNumber.size() <= 80))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && data.totalQuantity is number && data.totalQuantity >= 0
+        && data.totalAmount is number && data.totalAmount >= 0
+        && data.itemCount is number && data.itemCount >= 1
+        && data.status in ['SELESAI', 'DIBATALKAN']
+        && (!('reversedByTransactionId' in data) || (data.reversedByTransactionId is string && data.reversedByTransactionId.size() <= 128))
+        && (!('reversalOfTransactionId' in data) || (data.reversalOfTransactionId is string && data.reversalOfTransactionId.size() <= 128))
+        && (!('reversalReason' in data) || (data.reversalReason is string && data.reversalReason.size() <= 400))
+        && data.warehouseId == 'MAIN_GUDANG'
+        && isValidId(data.createdByUid)
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransactionDetail(data) {
+      return data.keys().hasAll([
+          'transactionId', 'transactionNumber', 'transactionType', 'transactionDate',
+          'itemId', 'itemCode', 'itemName', 'unit', 'quantity', 'unitPrice', 'totalPrice',
+          'stockBefore', 'stockAfter', 'avgCostBefore', 'avgCostAfter',
+          'warehouseId', 'createdByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'transactionId', 'transactionNumber', 'transactionType', 'transactionDate',
+          'itemId', 'itemCode', 'itemName', 'unit', 'quantity', 'unitPrice', 'totalPrice',
+          'stockBefore', 'stockAfter', 'avgCostBefore', 'avgCostAfter', 'notes',
+          'warehouseId', 'createdByUid', 'createdAt'
+        ])
+        && isValidId(data.transactionId)
+        && data.transactionNumber is string && data.transactionNumber.size() >= 3 && data.transactionNumber.size() <= 60
+        && data.transactionType in ['STOK_AWAL', 'BARANG_MASUK', 'BARANG_KELUAR', 'PENYESUAIAN', 'PEMBATALAN']
+        && data.transactionDate is string && data.transactionDate.size() >= 10 && data.transactionDate.size() <= 25
+        && isValidId(data.itemId)
+        && data.itemCode is string && data.itemCode.size() >= 2 && data.itemCode.size() <= 40
+        && data.itemName is string && data.itemName.size() >= 2 && data.itemName.size() <= 160
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 30
+        && data.quantity is number && data.quantity > 0
+        && data.unitPrice is number && data.unitPrice >= 0
+        && data.totalPrice is number && data.totalPrice >= 0
+        && data.stockBefore is number && data.stockBefore >= 0
+        && data.stockAfter is number && data.stockAfter >= 0
+        && data.avgCostBefore is number && data.avgCostBefore >= 0
+        && data.avgCostAfter is number && data.avgCostAfter >= 0
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 400))
+        && data.warehouseId == 'MAIN_GUDANG'
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidInventoryMovement(data) {
+      return data.keys().hasAll([
+          'transactionId', 'transactionNumber', 'movementType', 'movementDate', 'sequence',
+          'itemId', 'itemCode', 'itemName', 'unit', 'quantityChange', 'quantityAbs',
+          'unitCost', 'totalCost', 'stockBefore', 'stockAfter',
+          'avgCostBefore', 'avgCostAfter', 'valueBefore', 'valueAfter',
+          'warehouseId', 'createdByUid', 'createdByName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'transactionId', 'transactionNumber', 'movementType', 'movementDate', 'sequence',
+          'itemId', 'itemCode', 'itemName', 'categoryName', 'unit', 'quantityChange', 'quantityAbs',
+          'unitCost', 'totalCost', 'stockBefore', 'stockAfter',
+          'avgCostBefore', 'avgCostAfter', 'valueBefore', 'valueAfter', 'notes',
+          'warehouseId', 'createdByUid', 'createdByName', 'createdAt'
+        ])
+        && isValidId(data.transactionId)
+        && data.transactionNumber is string && data.transactionNumber.size() >= 3 && data.transactionNumber.size() <= 60
+        && data.movementType in ['STOK_AWAL', 'MASUK', 'KELUAR', 'PENYESUAIAN_TAMBAH', 'PENYESUAIAN_KURANG', 'KOREKSI_MASUK', 'KOREKSI_KELUAR']
+        && data.movementDate is string && data.movementDate.size() >= 10 && data.movementDate.size() <= 25
+        && data.sequence is number && data.sequence >= 0
+        && isValidId(data.itemId)
+        && data.itemCode is string && data.itemCode.size() >= 2 && data.itemCode.size() <= 40
+        && data.itemName is string && data.itemName.size() >= 2 && data.itemName.size() <= 160
+        && (!('categoryName' in data) || (data.categoryName is string && data.categoryName.size() <= 100))
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 30
+        && data.quantityChange is number
+        && data.quantityAbs is number && data.quantityAbs > 0
+        && data.unitCost is number && data.unitCost >= 0
+        && data.totalCost is number && data.totalCost >= 0
+        && data.stockBefore is number && data.stockBefore >= 0
+        && data.stockAfter is number && data.stockAfter >= 0
+        && data.avgCostBefore is number && data.avgCostBefore >= 0
+        && data.avgCostAfter is number && data.avgCostAfter >= 0
+        && data.valueBefore is number && data.valueBefore >= 0
+        && data.valueAfter is number && data.valueAfter >= 0
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 400))
+        && data.warehouseId == 'MAIN_GUDANG'
+        && isValidId(data.createdByUid)
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStockAdjustment(data) {
+      return data.keys().hasAll([
+          'adjustmentNumber', 'adjustmentDate', 'itemId', 'itemCode', 'itemName', 'unit',
+          'systemStock', 'actualStock', 'difference', 'adjustmentType', 'reason',
+          'unitValueUsed', 'totalValueImpact', 'officerUid', 'officerName',
+          'approvalStatus', 'warehouseId', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'adjustmentNumber', 'transactionId', 'adjustmentDate', 'itemId', 'itemCode', 'itemName', 'unit',
+          'systemStock', 'actualStock', 'difference', 'adjustmentType', 'reason',
+          'unitValueUsed', 'totalValueImpact', 'officerUid', 'officerName',
+          'approvalStatus', 'approvedByUid', 'approvedByName', 'approvedAt',
+          'warehouseId', 'createdAt'
+        ])
+        && data.adjustmentNumber is string && data.adjustmentNumber.size() >= 3 && data.adjustmentNumber.size() <= 60
+        && (!('transactionId' in data) || (data.transactionId is string && data.transactionId.size() <= 128))
+        && data.adjustmentDate is string && data.adjustmentDate.size() >= 10 && data.adjustmentDate.size() <= 25
+        && isValidId(data.itemId)
+        && data.itemCode is string && data.itemCode.size() >= 2 && data.itemCode.size() <= 40
+        && data.itemName is string && data.itemName.size() >= 2 && data.itemName.size() <= 160
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 30
+        && data.systemStock is number && data.systemStock >= 0
+        && data.actualStock is number && data.actualStock >= 0
+        && data.difference is number
+        && data.adjustmentType in ['PENAMBAHAN', 'PENGURANGAN']
+        && data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 500
+        && data.unitValueUsed is number && data.unitValueUsed >= 0
+        && data.totalValueImpact is number && data.totalValueImpact >= 0
+        && isValidId(data.officerUid)
+        && data.officerName is string && data.officerName.size() >= 1 && data.officerName.size() <= 120
+        && data.approvalStatus in ['MENUNGGU', 'DISETUJUI', 'DITOLAK']
+        && (!('approvedByUid' in data) || (data.approvedByUid is string && data.approvedByUid.size() <= 128))
+        && (!('approvedByName' in data) || (data.approvedByName is string && data.approvedByName.size() <= 120))
+        && (!('approvedAt' in data) || data.approvedAt is timestamp)
+        && data.warehouseId == 'MAIN_GUDANG'
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll([
+          'cooperativeName', 'appTitle', 'signerLeftTitle', 'signerRightTitle',
+          'units', 'lowStockAlertEnabled', 'updatedByUid', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'cooperativeName', 'address', 'phone', 'logoUrl', 'logoDataUrl', 'appTitle',
+          'reportIdentity', 'signerLeftTitle', 'signerLeftName', 'signerRightTitle', 'signerRightName',
+          'currencyFormat', 'dateFormat', 'units', 'lowStockAlertEnabled', 'updatedByUid', 'updatedAt'
+        ])
+        && data.cooperativeName is string && data.cooperativeName.size() >= 3 && data.cooperativeName.size() <= 160
+        && (!('address' in data) || (data.address is string && data.address.size() <= 300))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 60))
+        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 1500))
+        && (!('logoDataUrl' in data) || (data.logoDataUrl is string && data.logoDataUrl.size() <= 300000))
+        && data.appTitle is string && data.appTitle.size() >= 5 && data.appTitle.size() <= 200
+        && (!('reportIdentity' in data) || (data.reportIdentity is string && data.reportIdentity.size() <= 250))
+        && data.signerLeftTitle is string && data.signerLeftTitle.size() >= 1 && data.signerLeftTitle.size() <= 100
+        && (!('signerLeftName' in data) || (data.signerLeftName is string && data.signerLeftName.size() <= 120))
+        && data.signerRightTitle is string && data.signerRightTitle.size() >= 1 && data.signerRightTitle.size() <= 100
+        && (!('signerRightName' in data) || (data.signerRightName is string && data.signerRightName.size() <= 120))
+        && (!('currencyFormat' in data) || (data.currencyFormat is string && data.currencyFormat.size() <= 20))
+        && (!('dateFormat' in data) || (data.dateFormat is string && data.dateFormat.size() <= 30))
+        && data.units is list && data.units.size() >= 1 && data.units.size() <= 30 && data.units[0] is string
+        && data.lowStockAlertEnabled is bool
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicBrand(data) {
+      return data.keys().hasAll(['cooperativeName', 'appTitle', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['cooperativeName', 'appTitle', 'logoUrl', 'logoDataUrl', 'updatedByUid', 'updatedAt'])
+        && data.cooperativeName is string && data.cooperativeName.size() >= 3 && data.cooperativeName.size() <= 160
+        && data.appTitle is string && data.appTitle.size() >= 5 && data.appTitle.size() <= 200
+        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 1500))
+        && (!('logoDataUrl' in data) || (data.logoDataUrl is string && data.logoDataUrl.size() <= 300000))
+        && isValidId(data.updatedByUid)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'action', 'entityType', 'entityId', 'summary', 'warehouseId',
+          'performedByUid', 'performedByName', 'performedByRole', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'action', 'entityType', 'entityId', 'summary', 'beforeData', 'afterData',
+          'reason', 'warehouseId', 'performedByUid', 'performedByName', 'performedByRole', 'createdAt'
+        ])
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 80
+        && data.entityType is string && data.entityType.size() >= 2 && data.entityType.size() <= 60
+        && isValidId(data.entityId)
+        && data.summary is string && data.summary.size() >= 3 && data.summary.size() <= 300
+        && (!('beforeData' in data) || (data.beforeData is string && data.beforeData.size() <= 4000))
+        && (!('afterData' in data) || (data.afterData is string && data.afterData.size() <= 4000))
+        && (!('reason' in data) || (data.reason is string && data.reason.size() <= 400))
+        && data.warehouseId == 'MAIN_GUDANG'
+        && isValidId(data.performedByUid)
+        && data.performedByName is string && data.performedByName.size() >= 1 && data.performedByName.size() <= 120
+        && data.performedByRole in ['ADMIN', 'PETUGAS']
+        && data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // Connection check doc
+    // =========================================================================
+    match /test/{docId} {
+      allow get: if isSignedIn() && isValidId(docId);
+    }
+
+    // =========================================================================
+    // 1. users (PII Isolated: owner or admin only)
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin() && existing().warehouseId == 'MAIN_GUDANG';
+
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isValidUser(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            request.auth.uid == userId && (
+              (isBootstrappedAdmin() && incoming().role == 'ADMIN' && incoming().isActive == true) ||
+              (incoming().role == 'PETUGAS' && incoming().isActive == false)
+            )
+          )
+        );
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().warehouseId == existing().warehouseId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'fullName', 'role', 'isActive', 'phone', 'position', 'updatedAt'])) ||
+          (request.auth.uid == userId && isActiveUser() && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'updatedAt']))
+        );
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 2. categories
+    // =========================================================================
+    match /categories/{categoryId} {
+      allow get: if isStaffOrAdmin() && isValidId(categoryId);
+      allow list: if isStaffOrAdmin() && existing().warehouseId == 'MAIN_GUDANG';
+
+      allow create: if isAdmin()
+        && isValidId(categoryId)
+        && isValidCategory(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidId(categoryId)
+        && isValidCategory(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'codePrefix', 'description', 'isActive', 'updatedAt']);
+
+      allow delete: if isAdmin() && isValidId(categoryId);
+    }
+
+    // =========================================================================
+    // 3. items
+    // =========================================================================
+    match /items/{itemId} {
+      allow get: if isStaffOrAdmin() && isValidId(itemId);
+      allow list: if isStaffOrAdmin() && existing().warehouseId == 'MAIN_GUDANG';
+
+      allow create: if isAdmin()
+        && isValidId(itemId)
+        && isValidItem(incoming())
+        && exists(/databases/$(database)/documents/categories/$(incoming().categoryId))
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isStaffOrAdmin()
+        && isValidId(itemId)
+        && isValidItem(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().warehouseId == existing().warehouseId
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Admin updates item metadata and/or stock valuation
+          (
+            isAdmin()
+            && exists(/databases/$(database)/documents/categories/$(incoming().categoryId))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'code', 'name', 'categoryId', 'categoryName', 'brand', 'modelType', 'specifications',
+              'unit', 'referencePrice', 'minStock', 'rackLocation', 'photoUrl', 'notes', 'isActive',
+              'currentStock', 'currentAvgCost', 'currentTotalValue', 'hasTransactions', 'initialStockPeriod', 'updatedAt'
+            ])
+          ) ||
+          // Action: Staff updates stock counters atomically during Barang Masuk / Barang Keluar
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'currentStock', 'currentAvgCost', 'currentTotalValue', 'hasTransactions', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(itemId) && existing().hasTransactions == false;
+    }
+
+    // =========================================================================
+    // 4. transactions (Immutable deletion; updates restricted to reversal)
+    // =========================================================================
+    match /transactions/{transactionId} {
+      allow get: if isStaffOrAdmin() && isValidId(transactionId);
+      allow list: if isStaffOrAdmin() && existing().warehouseId == 'MAIN_GUDANG';
+
+      allow create: if isStaffOrAdmin()
+        && isValidId(transactionId)
+        && isValidTransaction(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().status == 'SELESAI'
+        && (
+          isAdmin() ||
+          incoming().type in ['BARANG_MASUK', 'BARANG_KELUAR']
+        );
+
+      // Action-Based Update: ONLY Admin can mark a completed transaction as DIBATALKAN via reversal
+      allow update: if isAdmin()
+        && isValidId(transactionId)
+        && isValidTransaction(incoming())
+        && existing().status == 'SELESAI'
+        && incoming().status == 'DIBATALKAN'
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reversedByTransactionId', 'reversalReason', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 5. transaction_details (Immutable ledger line items)
+    // =========================================================================
+    match /transaction_details/{detailId} {
+      allow get: if isStaffOrAdmin() && isValidId(detailId);
+      allow list: if isStaffOrAdmin() && existing().warehouseId == 'MAIN_GUDANG';
+
+      allow create: if isStaffOrAdmin()
+        && isValidId(detailId)
+        && isValidTransactionDetail(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/transactions/$(incoming().transactionId))
+        && existsAfter(/databases/$(database)/documents/items/$(incoming().itemId));
+
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // 6. inventory_movements (Immutable stock ledger)
+    // =========================================================================
+    match /inventory_movements/{movementId} {
+      allow get: if isStaffOrAdmin() && isValidId(movementId);
+      allow list: if isStaffOrAdmin() && existing().warehouseId == 'MAIN_GUDANG';
+
+      allow create: if isStaffOrAdmin()
+        && isValidId(movementId)
+        && isValidInventoryMovement(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/transactions/$(incoming().transactionId))
+        && existsAfter(/databases/$(database)/documents/items/$(incoming().itemId));
+
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // 7. stock_adjustments
+    // =========================================================================
+    match /stock_adjustments/{adjustmentId} {
+      allow get: if isStaffOrAdmin() && isValidId(adjustmentId);
+      allow list: if isStaffOrAdmin() && existing().warehouseId == 'MAIN_GUDANG';
+
+      allow create: if isStaffOrAdmin()
+        && isValidId(adjustmentId)
+        && isValidStockAdjustment(incoming())
+        && incoming().officerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/items/$(incoming().itemId))
+        && (
+          (isAdmin() && incoming().approvalStatus == 'DISETUJUI' && incoming().approvedAt == request.time) ||
+          (incoming().approvalStatus == 'MENUNGGU')
+        );
+
+      allow update: if isAdmin()
+        && isValidId(adjustmentId)
+        && isValidStockAdjustment(incoming())
+        && existing().approvalStatus == 'MENUNGGU'
+        && incoming().approvalStatus in ['DISETUJUI', 'DITOLAK']
+        && incoming().createdAt == existing().createdAt
+        && incoming().officerUid == existing().officerUid
+        && incoming().approvedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['approvalStatus', 'approvedByUid', 'approvedByName', 'approvedAt', 'transactionId']);
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 8. settings
+    // =========================================================================
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && (
+        settingId == 'public_brand' ||
+        (settingId == 'app' && isStaffOrAdmin())
+      );
+      allow list: if isAdmin();
+
+      allow create, update: if isAdmin()
+        && isValidId(settingId)
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && (
+          (settingId == 'app' && isValidSettings(incoming())) ||
+          (settingId == 'public_brand' && isValidPublicBrand(incoming()))
+        );
+
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 9. audit_logs (Immutable audit log)
+    // =========================================================================
+    match /audit_logs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin() && existing().warehouseId == 'MAIN_GUDANG';
+
+      allow create: if isStaffOrAdmin()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().performedByUid == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+  }
+}
