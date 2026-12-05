@@ -458,7 +458,7 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
               className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#18A6A0]/40 bg-[#18A6A0]/10 hover:bg-[#18A6A0]/20 text-xs sm:text-sm font-semibold text-[#142D50] transition-colors whitespace-nowrap"
             >
               <FileSpreadsheet className="w-4 h-4 text-[#18A6A0]" />
-              Tambah dari Excel
+              Tambah dari CSV / Excel
             </button>
             {(items.length > 0 || transactions.length > 0) && (
               <button

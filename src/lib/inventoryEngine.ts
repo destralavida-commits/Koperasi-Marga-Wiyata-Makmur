@@ -442,6 +442,7 @@ export interface ExcelNewItemPayload {
 
 export interface ImportItemsBatchResult {
   createdItemsCount: number;
+  createdItems: Array<{ id: string; code: string; name: string }>;
   skippedExistingCount: number;
   createdCategoriesCount: number;
   addedUnits: string[];
@@ -684,6 +685,7 @@ export async function importItemsFromExcelBatch(
 
     return {
       createdItemsCount: itemsToCreate.length,
+      createdItems: itemsToCreate.map((x) => ({ id: x.id, code: x.code, name: x.name })),
       skippedExistingCount,
       createdCategoriesCount: pendingCategories.length,
       addedUnits,
@@ -711,157 +713,195 @@ export async function recordInitialStockBatch(
 ): Promise<string> {
   if (rows.length === 0) throw new Error('Minimal satu barang harus dipilih untuk stok awal.');
   const periodKey = initialDate.slice(0, 7); // YYYY-MM
-  const txId = makeSafeId('TX_SA');
-  const txNumber = makeTransactionNumber('SA', initialDate);
-  const path = `transactions/${txId}`;
+  const baseTxNumber = makeTransactionNumber('SA', initialDate);
+  const CHUNK_SIZE = 120; // 120 * 3 writes + 2 = 362 <= 500 Firestore transaction limit
 
-  try {
-    await runTransaction(db, async (tx) => {
-      // 1. READ ALL ITEMS FIRST
-      const itemSnaps = await Promise.all(rows.map((r) => tx.get(doc(db, 'items', r.itemId))));
-      const baseSeq = Date.now() * 100;
+  const chunks: InitialStockRowInput[][] = [];
+  for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
+    chunks.push(rows.slice(i, i + CHUNK_SIZE));
+  }
 
-      let totalQuantity = 0;
-      let totalAmount = 0;
+  let firstTxId = '';
 
-      const computedRows = rows.map((row, idx) => {
-        const snap = itemSnaps[idx];
-        if (!snap.exists()) throw new Error(`Barang tidak ditemukan di database.`);
-        const itemData = snap.data() as Item;
-        if (itemData.initialStockPeriod === periodKey) {
-          throw new Error(
-            `Stok awal ganda dicegah: Barang ${itemData.code} (${itemData.name}) sudah memiliki pencatatan stok awal pada periode ${periodKey}.`
-          );
-        }
-        if (row.quantity <= 0) throw new Error(`Jumlah stok awal untuk ${itemData.name} harus lebih dari 0.`);
-        if (row.unitPrice < 0) throw new Error(`Harga beli untuk ${itemData.name} tidak boleh negatif.`);
+  for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
+    const chunkRows = chunks[chunkIdx];
+    const txId = makeSafeId('TX_SA');
+    if (chunkIdx === 0) firstTxId = txId;
+    const txNumber = chunks.length > 1 ? `${baseTxNumber}-${chunkIdx + 1}` : baseTxNumber;
+    const path = `transactions/${txId}`;
 
-        const stockBefore = Number(itemData.currentStock) || 0;
-        const avgCostBefore = Number(itemData.currentAvgCost) || 0;
-        const valueBefore = Number(itemData.currentTotalValue) || 0;
+    try {
+      await runTransaction(db, async (tx) => {
+        // 1. READ ALL ITEMS IN CHUNK FIRST
+        const itemSnaps = await Promise.all(
+          chunkRows.map((r) => tx.get(doc(db, 'items', r.itemId)))
+        );
+        const baseSeq = Date.now() * 100 + chunkIdx * 1000;
 
-        const rowValue = row.quantity * row.unitPrice;
-        const stockAfter = stockBefore + row.quantity;
-        const valueAfter = valueBefore + rowValue;
-        const avgCostAfter = stockAfter > 0 ? valueAfter / stockAfter : 0;
+        let totalQuantity = 0;
+        let totalAmount = 0;
 
-        totalQuantity += row.quantity;
-        totalAmount += rowValue;
+        const computedRows = chunkRows.map((row, idx) => {
+          const snap = itemSnaps[idx];
+          if (!snap.exists()) throw new Error('Barang tidak ditemukan di database.');
+          const itemData = snap.data() as Item;
+          if (itemData.initialStockPeriod === periodKey) {
+            throw new Error(
+              `Stok awal ganda dicegah: Barang ${itemData.code} (${itemData.name}) sudah memiliki pencatatan stok awal pada periode ${periodKey}.`
+            );
+          }
+          if (row.quantity <= 0) {
+            throw new Error(`Jumlah stok awal untuk ${itemData.name} harus lebih dari 0.`);
+          }
+          if (row.unitPrice < 0) {
+            throw new Error(`Harga beli untuk ${itemData.name} tidak boleh negatif.`);
+          }
 
-        return {
-          row,
-          itemId: snap.id,
-          itemData,
-          stockBefore,
-          stockAfter,
-          avgCostBefore,
-          avgCostAfter,
-          valueBefore,
-          valueAfter,
-          rowValue,
-          seq: baseSeq + idx,
-        };
-      });
+          const stockBefore = Number(itemData.currentStock) || 0;
+          const avgCostBefore = Number(itemData.currentAvgCost) || 0;
+          const valueBefore = Number(itemData.currentTotalValue) || 0;
 
-      // 2. WRITE TRANSACTION HEADER
-      tx.set(doc(db, 'transactions', txId), {
-        transactionNumber: txNumber,
-        type: 'STOK_AWAL',
-        transactionDate: initialDate,
-        supplierOrUnit: 'Saldo Awal Periode ' + periodKey,
-        notes: cleanStr(notes || `Pencatatan stok awal periode ${periodKey}`, 500),
-        totalQuantity,
-        totalAmount,
-        itemCount: computedRows.length,
-        status: 'SELESAI',
-        warehouseId: 'MAIN_GUDANG',
-        createdByUid: actor.uid,
-        createdByName: cleanStr(actor.fullName, 120),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+          const rowValue = row.quantity * row.unitPrice;
+          const stockAfter = stockBefore + row.quantity;
+          const valueAfter = valueBefore + rowValue;
+          const avgCostAfter = stockAfter > 0 ? valueAfter / stockAfter : 0;
 
-      // 3. WRITE DETAILS, MOVEMENTS, UPDATE ITEMS
-      for (const c of computedRows) {
-        tx.update(doc(db, 'items', c.itemId), {
-          currentStock: c.stockAfter,
-          currentAvgCost: c.avgCostAfter,
-          currentTotalValue: c.valueAfter,
-          hasTransactions: true,
-          initialStockPeriod: periodKey,
-          updatedAt: serverTimestamp(),
+          totalQuantity += row.quantity;
+          totalAmount += rowValue;
+
+          return {
+            row,
+            itemId: snap.id,
+            itemData,
+            stockBefore,
+            stockAfter,
+            avgCostBefore,
+            avgCostAfter,
+            valueBefore,
+            valueAfter,
+            rowValue,
+            seq: baseSeq + idx,
+          };
         });
 
-        tx.set(doc(db, 'transaction_details', makeSafeId('DET')), {
-          transactionId: txId,
+        // 2. WRITE TRANSACTION HEADER
+        tx.set(doc(db, 'transactions', txId), {
           transactionNumber: txNumber,
-          transactionType: 'STOK_AWAL',
+          type: 'STOK_AWAL',
           transactionDate: initialDate,
-          itemId: c.itemId,
-          itemCode: c.itemData.code,
-          itemName: c.itemData.name,
-          unit: c.itemData.unit,
-          quantity: c.row.quantity,
-          unitPrice: c.row.unitPrice,
-          totalPrice: c.rowValue,
-          stockBefore: c.stockBefore,
-          stockAfter: c.stockAfter,
-          avgCostBefore: c.avgCostBefore,
-          avgCostAfter: c.avgCostAfter,
-          notes: cleanStr(c.row.notes || notes, 400),
-          warehouseId: 'MAIN_GUDANG',
-          createdByUid: actor.uid,
-          createdAt: serverTimestamp(),
-        });
-
-        tx.set(doc(db, 'inventory_movements', makeSafeId('MOV')), {
-          transactionId: txId,
-          transactionNumber: txNumber,
-          movementType: 'STOK_AWAL',
-          movementDate: initialDate,
-          sequence: c.seq,
-          itemId: c.itemId,
-          itemCode: c.itemData.code,
-          itemName: c.itemData.name,
-          categoryName: c.itemData.categoryName || '',
-          unit: c.itemData.unit,
-          quantityChange: c.row.quantity,
-          quantityAbs: c.row.quantity,
-          unitCost: c.row.unitPrice,
-          totalCost: c.rowValue,
-          stockBefore: c.stockBefore,
-          stockAfter: c.stockAfter,
-          avgCostBefore: c.avgCostBefore,
-          avgCostAfter: c.avgCostAfter,
-          valueBefore: c.valueBefore,
-          valueAfter: c.valueAfter,
-          notes: cleanStr(c.row.notes || `Stok awal periode ${periodKey}`, 400),
+          supplierOrUnit: 'Saldo Awal Periode ' + periodKey,
+          notes: cleanStr(
+            notes ||
+              `Pencatatan stok awal periode ${periodKey}${
+                chunks.length > 1 ? ` (Bagian ${chunkIdx + 1}/${chunks.length})` : ''
+              }`,
+            500
+          ),
+          totalQuantity,
+          totalAmount,
+          itemCount: computedRows.length,
+          status: 'SELESAI',
           warehouseId: 'MAIN_GUDANG',
           createdByUid: actor.uid,
           createdByName: cleanStr(actor.fullName, 120),
           createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
         });
-      }
 
-      tx.set(
-        doc(db, 'audit_logs', makeSafeId('LOG')),
-        buildAuditPayload(
-          actor,
-          'STOK_AWAL',
-          'transaction',
-          txId,
-          `Mencatat stok awal ${txNumber} (${computedRows.length} jenis barang, total nilai ${Math.round(totalAmount)})`,
-          { afterData: { transactionNumber: txNumber, itemCount: computedRows.length, totalQuantity, totalAmount } }
-        )
-      );
-    });
-    return txId;
-  } catch (err) {
-    if (err instanceof Error && !err.message.includes('permission-denied') && !err.message.includes('Missing or insufficient')) {
-      throw err;
+        // 3. WRITE DETAILS, MOVEMENTS, UPDATE ITEMS
+        for (const c of computedRows) {
+          tx.update(doc(db, 'items', c.itemId), {
+            currentStock: c.stockAfter,
+            currentAvgCost: c.avgCostAfter,
+            currentTotalValue: c.valueAfter,
+            hasTransactions: true,
+            initialStockPeriod: periodKey,
+            updatedAt: serverTimestamp(),
+          });
+
+          tx.set(doc(db, 'transaction_details', makeSafeId('DET')), {
+            transactionId: txId,
+            transactionNumber: txNumber,
+            transactionType: 'STOK_AWAL',
+            transactionDate: initialDate,
+            itemId: c.itemId,
+            itemCode: c.itemData.code,
+            itemName: c.itemData.name,
+            unit: c.itemData.unit,
+            quantity: c.row.quantity,
+            unitPrice: c.row.unitPrice,
+            totalPrice: c.rowValue,
+            stockBefore: c.stockBefore,
+            stockAfter: c.stockAfter,
+            avgCostBefore: c.avgCostBefore,
+            avgCostAfter: c.avgCostAfter,
+            notes: cleanStr(c.row.notes || notes, 400),
+            warehouseId: 'MAIN_GUDANG',
+            createdByUid: actor.uid,
+            createdAt: serverTimestamp(),
+          });
+
+          tx.set(doc(db, 'inventory_movements', makeSafeId('MOV')), {
+            transactionId: txId,
+            transactionNumber: txNumber,
+            movementType: 'STOK_AWAL',
+            movementDate: initialDate,
+            sequence: c.seq,
+            itemId: c.itemId,
+            itemCode: c.itemData.code,
+            itemName: c.itemData.name,
+            categoryName: c.itemData.categoryName || '',
+            unit: c.itemData.unit,
+            quantityChange: c.row.quantity,
+            quantityAbs: c.row.quantity,
+            unitCost: c.row.unitPrice,
+            totalCost: c.rowValue,
+            stockBefore: c.stockBefore,
+            stockAfter: c.stockAfter,
+            avgCostBefore: c.avgCostBefore,
+            avgCostAfter: c.avgCostAfter,
+            valueBefore: c.valueBefore,
+            valueAfter: c.valueAfter,
+            notes: cleanStr(c.row.notes || `Stok awal periode ${periodKey}`, 400),
+            warehouseId: 'MAIN_GUDANG',
+            createdByUid: actor.uid,
+            createdByName: cleanStr(actor.fullName, 120),
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        tx.set(
+          doc(db, 'audit_logs', makeSafeId('LOG')),
+          buildAuditPayload(
+            actor,
+            'STOK_AWAL',
+            'transaction',
+            txId,
+            `Mencatat stok awal ${txNumber} (${computedRows.length} jenis barang, total nilai ${Math.round(totalAmount)})`,
+            {
+              afterData: {
+                transactionNumber: txNumber,
+                itemCount: computedRows.length,
+                totalQuantity,
+                totalAmount,
+              },
+            }
+          )
+        );
+      });
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        !err.message.includes('permission-denied') &&
+        !err.message.includes('Missing or insufficient')
+      ) {
+        throw err;
+      }
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
-    handleFirestoreError(err, OperationType.WRITE, path);
   }
+
+  return firstTxId;
 }
 
 // =============================================================================

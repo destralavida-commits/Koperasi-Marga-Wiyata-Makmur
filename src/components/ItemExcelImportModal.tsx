@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Download,
   FileSpreadsheet,
+  FileText,
   Info,
   Save,
   ShieldCheck,
@@ -16,9 +17,12 @@ import { useToast } from './ToastProvider';
 import {
   formatNumber,
   formatRupiah,
+  todayISO,
   translateFirestoreError,
 } from '../lib/formatters';
 import {
+  downloadAssetReportCsvTemplate,
+  downloadAssetReportXlsxTemplate,
   downloadItemImportTemplate,
   ParsedItemImportRow,
   ParsedItemImportStatus,
@@ -27,6 +31,8 @@ import {
 import {
   ImportItemsBatchResult,
   importItemsFromExcelBatch,
+  InitialStockRowInput,
+  recordInitialStockBatch,
 } from '../lib/inventoryEngine';
 
 interface ItemExcelImportModalProps {
@@ -43,12 +49,18 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [autoCreateCategory, setAutoCreateCategory] = useState(true);
+  const [recordInitialStock, setRecordInitialStock] = useState(true);
+  const [initialStockDate, setInitialStockDate] = useState(todayISO());
   const [parsedRows, setParsedRows] = useState<ParsedItemImportRow[]>([]);
   const [statusFilter, setStatusFilter] = useState<'ALL' | ParsedItemImportStatus>('ALL');
-  const [downloadingTemplate, setDownloadingTemplate] = useState(false);
+  const [downloadingTemplate, setDownloadingTemplate] = useState<
+    'csv' | 'xlsx' | 'tabular' | null
+  >(null);
   const [parsing, setParsing] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [importResult, setImportResult] = useState<ImportItemsBatchResult | null>(null);
+  const [importResult, setImportResult] = useState<
+    (ImportItemsBatchResult & { initialStockCount: number; initialStockValue: number }) | null
+  >(null);
   const [skippedOnReadCount, setSkippedOnReadCount] = useState(0);
 
   const actor = useMemo(
@@ -60,7 +72,7 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
     [profile]
   );
 
-  // Re-evaluate uploaded Excel file whenever autoCreateCategory toggles
+  // Re-evaluate uploaded CSV / Excel file whenever autoCreateCategory toggles
   useEffect(() => {
     if (!selectedFile) return;
     let cancelled = false;
@@ -74,15 +86,15 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
         if (rows.length === 0) {
           showToast(
             'warning',
-            'File Excel Kosong',
-            'Tidak ditemukan baris data barang pada lembar kerja pertama.'
+            'Data Barang Tidak Ditemukan',
+            'Pastikan file menggunakan format Laporan Asset Barang (Kategori : ..., No | Kode / Produk | Stok | Satuan | Harga Beli) atau Template Tambah Barang.'
           );
         }
       })
       .catch((err) => {
         if (cancelled) return;
         setParsedRows([]);
-        showToast('error', 'Gagal Membaca File Excel', translateFirestoreError(err));
+        showToast('error', 'Gagal Membaca File', translateFirestoreError(err));
       })
       .finally(() => {
         if (!cancelled) setParsing(false);
@@ -99,13 +111,54 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
   const skippedRows = parsedRows.filter((r) => r.status === 'SKIP_EXISTS');
   const errorRows = parsedRows.filter((r) => r.status === 'ERROR');
 
+  const newRowsWithStock = newRows.filter((r) => r.initialStock > 0);
+  const totalNewAssetValue = newRows.reduce(
+    (sum, r) => sum + r.initialStock * r.referencePrice,
+    0
+  );
+  const totalFileAssetValue = parsedRows
+    .filter((r) => r.status !== 'ERROR')
+    .reduce((sum, r) => sum + r.initialStock * r.referencePrice, 0);
+
   const visibleRows =
     statusFilter === 'ALL'
       ? parsedRows
       : parsedRows.filter((r) => r.status === statusFilter);
 
-  const handleDownloadTemplate = async () => {
-    setDownloadingTemplate(true);
+  const handleDownloadCsvTemplate = () => {
+    setDownloadingTemplate('csv');
+    try {
+      downloadAssetReportCsvTemplate({ categories, settings });
+      showToast(
+        'success',
+        'Template CSV Diunduh',
+        'Format file sudah sama persis dengan Laporan Asset Barang. Isi data barang lalu unggah kembali.'
+      );
+    } catch (err) {
+      showToast('error', 'Gagal Mengunduh Template CSV', translateFirestoreError(err));
+    } finally {
+      setDownloadingTemplate(null);
+    }
+  };
+
+  const handleDownloadAssetXlsxTemplate = async () => {
+    setDownloadingTemplate('xlsx');
+    try {
+      await downloadAssetReportXlsxTemplate({ categories, settings });
+      showToast(
+        'success',
+        'Template Excel Diunduh',
+        'Template Excel menggunakan format Laporan Asset Barang (Kategori, Kode | Produk, Stok, Satuan, Harga Beli).'
+      );
+    } catch (err) {
+      showToast('error', 'Gagal Mengunduh Template Excel', translateFirestoreError(err));
+    } finally {
+      setDownloadingTemplate(null);
+    }
+  };
+
+  const handleDownloadTabularTemplate = async () => {
+    setDownloadingTemplate('tabular');
     try {
       await downloadItemImportTemplate({
         categories,
@@ -115,13 +168,13 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
       });
       showToast(
         'success',
-        'Template Diunduh',
-        'Isi data barang baru pada sheet Template_Tambah_Barang lalu unggah kembali.'
+        'Template Lengkap Diunduh',
+        'Isi data barang pada sheet Template_Tambah_Barang lalu unggah kembali.'
       );
     } catch (err) {
       showToast('error', 'Gagal Mengunduh Template', translateFirestoreError(err));
     } finally {
-      setDownloadingTemplate(false);
+      setDownloadingTemplate(null);
     }
   };
 
@@ -148,11 +201,20 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
       new Set(newRows.filter((r) => r.willCreateCategory).map((r) => r.resolvedCategoryName))
     );
 
+    const willRecordStock = recordInitialStock && newRowsWithStock.length > 0;
     const ok = await confirmAction({
-      title: 'Tambahkan Barang Baru dari Excel?',
+      title: 'Tambahkan Barang Baru ke Gudang?',
       message: `${newRows.length} barang baru akan ditambahkan ke Master Data Barang.${
         newCatNames.length > 0
-          ? ` ${newCatNames.length} kategori baru (${newCatNames.join(', ')}) juga akan dibuat otomatis.`
+          ? ` ${newCatNames.length} kategori baru (${newCatNames.slice(0, 6).join(', ')}${
+              newCatNames.length > 6 ? ', ...' : ''
+            }) akan dibuat otomatis.`
+          : ''
+      }${
+        willRecordStock
+          ? ` Stok awal otomatis dicatat untuk ${newRowsWithStock.length} barang (total nilai ${formatRupiah(
+              totalNewAssetValue
+            )}).`
           : ''
       }${
         skippedRows.length > 0
@@ -188,14 +250,57 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
         { currentSettings: settings }
       );
 
+      let savedStockCount = 0;
+      let savedStockVal = 0;
+
+      if (willRecordStock && res.createdItems.length > 0) {
+        const createdByCode = new Map<string, string>();
+        const createdByName = new Map<string, string>();
+        res.createdItems.forEach((ci) => {
+          createdByCode.set(ci.code.trim().toUpperCase(), ci.id);
+          createdByName.set(ci.name.trim().toLowerCase(), ci.id);
+        });
+
+        const stockBatchRows: InitialStockRowInput[] = [];
+        for (const row of newRowsWithStock) {
+          const itemId =
+            createdByCode.get(row.resolvedCode.trim().toUpperCase()) ||
+            createdByName.get(row.name.trim().toLowerCase());
+          if (!itemId) continue;
+          stockBatchRows.push({
+            itemId,
+            quantity: row.initialStock,
+            unitPrice: row.referencePrice,
+            notes: 'Stok awal otomatis dari impor daftar barang',
+          });
+          savedStockCount++;
+          savedStockVal += row.initialStock * row.referencePrice;
+        }
+
+        if (stockBatchRows.length > 0) {
+          await recordInitialStockBatch(
+            actor,
+            initialStockDate || todayISO(),
+            stockBatchRows,
+            `Stok awal otomatis dari impor ${selectedFile?.name || 'file'}`
+          );
+        }
+      }
+
       setSkippedOnReadCount(skippedRows.length);
-      setImportResult(res);
+      setImportResult({
+        ...res,
+        initialStockCount: savedStockCount,
+        initialStockValue: savedStockVal,
+      });
       setSelectedFile(null);
       setParsedRows([]);
       showToast(
         'success',
         'Impor Barang Selesai',
-        `${res.createdItemsCount} barang baru berhasil ditambahkan tanpa mengubah barang yang sudah ada.`
+        `${res.createdItemsCount} barang baru berhasil ditambahkan${
+          savedStockCount > 0 ? ` beserta stok awal untuk ${savedStockCount} barang` : ''
+        }.`
       );
     } catch (err) {
       showToast('error', 'Gagal Menambahkan Barang', translateFirestoreError(err));
@@ -215,7 +320,7 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-[#142D50]/50 flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-5xl w-full my-6 overflow-hidden flex flex-col max-h-[90vh]">
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-6xl w-full my-6 overflow-hidden flex flex-col max-h-[92vh]">
         {/* Modal Header */}
         <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50/70">
           <div className="flex items-center gap-3">
@@ -224,10 +329,10 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
             </div>
             <div>
               <h3 className="text-base font-bold text-[#142D50]">
-                Tambah Barang dari Excel (.xlsx)
+                Tambah Barang dari CSV / Excel
               </h3>
               <p className="text-xs text-slate-500">
-                Tambahkan banyak barang baru sekaligus menggunakan format resmi aplikasi
+                Mendukung langsung format Laporan Asset Barang (CSV / XLSX) maupun template tabel resmi
               </p>
             </div>
           </div>
@@ -247,10 +352,23 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
           <div className="bg-blue-50/80 border border-blue-200 rounded-xl p-3.5 flex items-start gap-3 text-xs text-[#142D50]">
             <ShieldCheck className="w-4 h-4 text-[#2878C8] shrink-0 mt-0.5" />
             <div>
-              <p className="font-semibold">Aman & Tidak Mengubah Barang Lama</p>
+              <p className="font-semibold">
+                Format Laporan Aset Siap Pakai & Aman untuk Data Lama
+              </p>
               <p className="text-slate-600 mt-0.5 leading-relaxed">
-                Fitur ini dapat digunakan kapan saja untuk menambah barang baru. Barang dengan{' '}
-                <span className="font-semibold">Kode Barang</span> atau identitas yang sudah terdaftar di aplikasi akan otomatis dilewati sehingga stok dan data barang lama tetap aman.
+                Anda dapat mengunggah langsung file CSV / Excel berformat{' '}
+                <span className="font-semibold">Laporan Asset Barang</span> (
+                <code className="bg-white/80 px-1 rounded border border-blue-100">
+                  Kategori : ...
+                </code>
+                ,{' '}
+                <code className="bg-white/80 px-1 rounded border border-blue-100">
+                  Kode | Nama Produk
+                </code>
+                , <span className="font-semibold">Stok</span>,{' '}
+                <span className="font-semibold">Satuan</span>,{' '}
+                <span className="font-semibold">Harga Beli</span>). Barang yang sudah
+                terdaftar di sistem otomatis dilewati tanpa mengubah data lama.
               </p>
             </div>
           </div>
@@ -263,21 +381,48 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
                   Langkah 1
                 </span>
                 <h4 className="text-sm font-bold text-[#142D50] mt-0.5">
-                  Unduh Template Excel Sesuai Aplikasi
+                  Unduh Contoh Format Laporan Aset (Opsional)
                 </h4>
                 <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                  Template sudah berisi kolom resmi, pilihan dropdown Kategori & Satuan, panduan pengisian, serta daftar barang yang sudah terdaftar agar tidak dobel.
+                  Jika sudah memiliki file CSV / Excel laporan aset koperasi (seperti{' '}
+                  <span className="font-semibold">ASET DES26.csv</span>), Anda bisa langsung
+                  mengunggahnya di Langkah 2. Atau unduh contoh format di bawah ini:
                 </p>
               </div>
-              <div>
+              <div className="space-y-2">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={handleDownloadCsvTemplate}
+                    disabled={downloadingTemplate !== null}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-[#142D50] hover:bg-slate-50 transition-colors disabled:opacity-60"
+                  >
+                    <FileText className="w-4 h-4 text-[#18A6A0]" />
+                    {downloadingTemplate === 'csv'
+                      ? 'Menyiapkan...'
+                      : 'Format Laporan Aset (.csv)'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadAssetXlsxTemplate}
+                    disabled={downloadingTemplate !== null}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-[#142D50] hover:bg-slate-50 transition-colors disabled:opacity-60"
+                  >
+                    <Download className="w-4 h-4 text-[#2878C8]" />
+                    {downloadingTemplate === 'xlsx'
+                      ? 'Menyiapkan...'
+                      : 'Format Laporan Aset (.xlsx)'}
+                  </button>
+                </div>
                 <button
                   type="button"
-                  onClick={handleDownloadTemplate}
-                  disabled={downloadingTemplate}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-[#142D50] hover:bg-slate-50 transition-colors disabled:opacity-60"
+                  onClick={handleDownloadTabularTemplate}
+                  disabled={downloadingTemplate !== null}
+                  className="text-[11px] text-[#2878C8] hover:underline font-medium"
                 >
-                  <Download className="w-4 h-4 text-[#2878C8]" />
-                  {downloadingTemplate ? 'Menyiapkan Template...' : 'Unduh Template Excel (.xlsx)'}
+                  {downloadingTemplate === 'tabular'
+                    ? 'Menyiapkan template lengkap...'
+                    : 'Atau unduh template tabel spesifikasi lengkap (.xlsx)'}
                 </button>
               </div>
             </div>
@@ -288,35 +433,63 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
                   Langkah 2
                 </span>
                 <h4 className="text-sm font-bold text-[#142D50] mt-0.5">
-                  Unggah File Excel & Pratinjau
+                  Unggah File (.csv / .xlsx) & Pengaturan Impor
                 </h4>
-                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                  Kolom <span className="font-semibold">Kode Barang</span> boleh dikosongkan agar dibuat otomatis oleh sistem sesuai kategori barang.
-                </p>
-                <label className="mt-2.5 inline-flex items-center gap-2 text-xs text-[#142D50] cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={autoCreateCategory}
-                    onChange={(e) => setAutoCreateCategory(e.target.checked)}
-                    className="rounded border-slate-300 text-[#2878C8]"
-                  />
-                  <span>Buat kategori baru otomatis jika belum terdaftar</span>
-                </label>
+                <div className="mt-2 space-y-2">
+                  <label className="flex items-start gap-2 text-xs text-[#142D50] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={autoCreateCategory}
+                      onChange={(e) => setAutoCreateCategory(e.target.checked)}
+                      className="rounded border-slate-300 text-[#2878C8] mt-0.5"
+                    />
+                    <span>Buat kategori baru otomatis jika belum terdaftar</span>
+                  </label>
+
+                  <label className="flex items-start gap-2 text-xs text-[#142D50] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={recordInitialStock}
+                      onChange={(e) => setRecordInitialStock(e.target.checked)}
+                      className="rounded border-slate-300 text-[#2878C8] mt-0.5"
+                    />
+                    <span>
+                      Catat Stok Awal otomatis untuk barang baru dengan{' '}
+                      <span className="font-semibold">Stok &gt; 0</span>
+                    </span>
+                  </label>
+
+                  {recordInitialStock && (
+                    <div className="pl-6 flex items-center gap-2 text-xs">
+                      <span className="text-slate-500">Tanggal Stok Awal:</span>
+                      <input
+                        type="date"
+                        value={initialStockDate}
+                        onChange={(e) => setInitialStockDate(e.target.value)}
+                        className="px-2 py-1 rounded-md border border-slate-200 bg-white text-xs text-[#142D50]"
+                      />
+                    </div>
+                  )}
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-3">
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
                 <label className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#18A6A0] hover:bg-[#148d88] text-white text-xs font-semibold cursor-pointer transition-colors">
                   <Upload className="w-4 h-4" />
-                  {parsing ? 'Membaca File...' : 'Pilih File Excel (.xlsx)'}
+                  {parsing ? 'Membaca File...' : 'Pilih File CSV / Excel'}
                   <input
                     type="file"
-                    accept=".xlsx"
+                    accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                     onChange={handleFileChange}
                     disabled={parsing || saving}
                     className="hidden"
                   />
                 </label>
                 {selectedFile && (
-                  <span className="text-xs text-slate-600 truncate max-w-[200px]" title={selectedFile.name}>
+                  <span
+                    className="text-xs text-slate-600 truncate max-w-[230px]"
+                    title={selectedFile.name}
+                  >
                     {selectedFile.name}
                   </span>
                 )}
@@ -332,13 +505,19 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
                 <p className="font-bold text-sm">
                   {importResult.createdItemsCount} Barang Baru Berhasil Ditambahkan
                 </p>
-                <p className="text-emerald-800">
+                <p className="text-emerald-800 leading-relaxed">
                   {importResult.createdCategoriesCount > 0 &&
                     `${importResult.createdCategoriesCount} kategori baru dibuat otomatis. `}
+                  {importResult.initialStockCount > 0 &&
+                    `Stok awal tercatat untuk ${importResult.initialStockCount} barang (total nilai aset ${formatRupiah(
+                      importResult.initialStockValue
+                    )}). `}
                   {importResult.addedUnits.length > 0 &&
-                    `Satuan baru ditambahkan ke pengaturan: ${importResult.addedUnits.join(', ')}. `}
+                    `Satuan baru ditambahkan: ${importResult.addedUnits.join(', ')}. `}
                   {skippedOnReadCount + importResult.skippedExistingCount > 0 &&
-                    `${skippedOnReadCount + importResult.skippedExistingCount} baris yang sudah ada dilewati tanpa mengubah data lama.`}
+                    `${
+                      skippedOnReadCount + importResult.skippedExistingCount
+                    } baris yang sudah ada dilewati tanpa mengubah data lama.`}
                 </p>
               </div>
             </div>
@@ -347,23 +526,29 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
           {/* Preview Section */}
           {parsedRows.length > 0 && (
             <div className="border border-slate-200 rounded-xl overflow-hidden">
-              <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-3 text-xs">
+              <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
                   <span className="font-bold text-[#142D50]">
-                    Pratinjau ({parsedRows.length} baris terbaca)
+                    Pratinjau ({parsedRows.length} barang terbaca)
                   </span>
                   <span className="text-emerald-700 font-semibold">
                     Siap Ditambahkan: {newRows.length}
                   </span>
+                  {recordInitialStock && newRowsWithStock.length > 0 && (
+                    <span className="text-[#2878C8] font-semibold">
+                      Stok Awal &gt; 0: {newRowsWithStock.length} item (
+                      {formatRupiah(totalNewAssetValue)})
+                    </span>
+                  )}
                   <span className="text-amber-700 font-semibold">
                     Dilewati (Sudah Ada): {skippedRows.length}
                   </span>
                   <span className="text-red-600 font-semibold">
-                    Perlu Diperbaiki: {errorRows.length}
+                    Error: {errorRows.length}
                   </span>
                 </div>
 
-                <div className="flex items-center gap-1 bg-white border border-slate-200 rounded-lg p-0.5 text-[11px]">
+                <div className="flex items-center gap-1 bg-white border border-slate-200 rounded-lg p-0.5 text-[11px] self-start lg:self-auto">
                   {(
                     [
                       { key: 'ALL', label: 'Semua' },
@@ -394,18 +579,19 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
                     <tr>
                       <th className="py-2.5 px-3 font-semibold">Baris</th>
                       <th className="py-2.5 px-3 font-semibold">Kode</th>
-                      <th className="py-2.5 px-3 font-semibold">Nama Barang & Detail</th>
+                      <th className="py-2.5 px-3 font-semibold">Nama Barang</th>
                       <th className="py-2.5 px-3 font-semibold">Kategori</th>
+                      <th className="py-2.5 px-3 font-semibold text-right">Stok</th>
                       <th className="py-2.5 px-3 font-semibold">Satuan</th>
-                      <th className="py-2.5 px-3 font-semibold text-right">Harga Ref.</th>
-                      <th className="py-2.5 px-3 font-semibold text-right">Min.</th>
+                      <th className="py-2.5 px-3 font-semibold text-right">Harga Beli</th>
+                      <th className="py-2.5 px-3 font-semibold text-right">Sub Total</th>
                       <th className="py-2.5 px-3 font-semibold">Status Validasi</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {visibleRows.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="py-8 text-center text-slate-400">
+                        <td colSpan={9} className="py-8 text-center text-slate-400">
                           Tidak ada baris pada filter ini.
                         </td>
                       </tr>
@@ -436,21 +622,28 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
                           </td>
                           <td className="py-2.5 px-3 max-w-xs">
                             <p className="font-semibold text-[#142D50]">{r.name || '-'}</p>
-                            <p className="text-[11px] text-slate-500 truncate">
-                              {[r.brand, r.modelType, r.specifications]
-                                .filter(Boolean)
-                                .join(' · ') || '-'}
-                            </p>
+                            {(r.brand || r.modelType || r.specifications) && (
+                              <p className="text-[11px] text-slate-500 truncate">
+                                {[r.brand, r.modelType, r.specifications]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </p>
+                            )}
                           </td>
-                          <td className="py-2.5 px-3">
-                            <span className="text-[#142D50]">{r.resolvedCategoryName || '-'}</span>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span className="text-[#142D50]">
+                              {r.resolvedCategoryName || '-'}
+                            </span>
                             {r.willCreateCategory && (
                               <span className="block text-[10px] font-semibold text-[#18A6A0]">
                                 + Kategori Baru ({r.suggestedCategoryPrefix})
                               </span>
                             )}
                           </td>
-                          <td className="py-2.5 px-3 font-medium">
+                          <td className="py-2.5 px-3 text-right tabular-nums font-medium">
+                            {formatNumber(r.initialStock)}
+                          </td>
+                          <td className="py-2.5 px-3 font-medium whitespace-nowrap">
                             {r.unit || '-'}
                             {r.isNewUnit && r.status === 'NEW' && (
                               <span className="block text-[10px] text-[#2878C8]">
@@ -458,11 +651,11 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
                               </span>
                             )}
                           </td>
-                          <td className="py-2.5 px-3 text-right tabular-nums">
+                          <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
                             {formatRupiah(r.referencePrice)}
                           </td>
-                          <td className="py-2.5 px-3 text-right tabular-nums">
-                            {formatNumber(r.minStock)}
+                          <td className="py-2.5 px-3 text-right tabular-nums font-medium whitespace-nowrap">
+                            {formatRupiah(r.initialStock * r.referencePrice)}
                           </td>
                           <td className="py-2.5 px-3 max-w-xs">
                             {r.status === 'NEW' && (
@@ -491,6 +684,17 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
                   </tbody>
                 </table>
               </div>
+
+              {totalFileAssetValue > 0 && (
+                <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs">
+                  <span className="text-slate-500">
+                    Total nilai aset seluruh baris valid di file:
+                  </span>
+                  <span className="font-bold text-[#142D50]">
+                    {formatRupiah(totalFileAssetValue)}
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
@@ -498,10 +702,12 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
             <div className="border border-dashed border-slate-200 rounded-xl p-6 text-center text-xs text-slate-500 flex flex-col items-center gap-1.5">
               <Info className="w-5 h-5 text-slate-400" />
               <p className="font-medium text-[#142D50]">
-                Belum ada file Excel yang dipilih
+                Belum ada file CSV / Excel yang dipilih
               </p>
               <p>
-                Unduh template di Langkah 1, isi daftar barang baru, lalu unggah file (.xlsx) pada Langkah 2 untuk melihat pratinjau sebelum disimpan.
+                Pilih file <span className="font-semibold">.csv</span> atau{' '}
+                <span className="font-semibold">.xlsx</span> berformat Laporan Asset Barang di
+                Langkah 2 untuk melihat pratinjau barang dan nilai stok sebelum disimpan.
               </p>
             </div>
           )}
@@ -511,7 +717,11 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
         <div className="px-6 py-4 border-t border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
           <div className="text-xs text-slate-500">
             {newRows.length > 0
-              ? `${newRows.length} barang baru siap ditambahkan ke Master Data Barang.`
+              ? `${newRows.length} barang baru siap ditambahkan${
+                  recordInitialStock && newRowsWithStock.length > 0
+                    ? ` (termasuk stok awal ${newRowsWithStock.length} barang)`
+                    : ''
+                }.`
               : 'Data barang lama di gudang tidak akan berubah selama proses impor.'}
           </div>
           <div className="flex items-center gap-2.5">
@@ -531,7 +741,7 @@ export const ItemExcelImportModal: React.FC<ItemExcelImportModalProps> = ({
             >
               <Save className="w-4 h-4" />
               {saving
-                ? 'Menambahkan Barang...'
+                ? 'Menyimpan Barang...'
                 : `Tambahkan ${newRows.length} Barang Baru`}
             </button>
           </div>

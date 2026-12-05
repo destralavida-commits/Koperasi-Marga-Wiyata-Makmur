@@ -647,8 +647,106 @@ export async function exportComprehensiveReportExcel(opts: {
 }
 
 // =============================================================================
-// 4. Template & Impor Master Barang Baru dari Excel (Non-Destruktif)
+// 4. Template & Impor Master Barang Baru dari CSV / Excel (Non-Destruktif)
 // =============================================================================
+function triggerCsvDownload(csvContent: string, fileName: string) {
+  const blob = new Blob(['\uFEFF' + csvContent], {
+    type: 'text/csv;charset=utf-8;',
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName.endsWith('.csv') ? fileName : `${fileName}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function escapeCsvField(value: string | number): string {
+  const s = String(value ?? '');
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function formatUsThousands(num: number): string {
+  const rounded = Math.round(num);
+  return rounded.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+export function parseCsvMatrix(rawText: string): string[][] {
+  const text = rawText.replace(/^\uFEFF/, '');
+  // Auto-detect delimiter (comma vs semicolon) outside quoted blocks
+  let commaScore = 0;
+  let semiScore = 0;
+  let inQ = false;
+  const scanLimit = Math.min(text.length, 4000);
+  for (let i = 0; i < scanLimit; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      if (inQ && text[i + 1] === '"') {
+        i++;
+      } else {
+        inQ = !inQ;
+      }
+    } else if (!inQ) {
+      if (ch === ',') commaScore++;
+      else if (ch === ';') semiScore++;
+    }
+  }
+  const delimiter = semiScore > commaScore ? ';' : ',';
+
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === delimiter) {
+        row.push(field.trim());
+        field = '';
+      } else if (ch === '\r') {
+        if (text[i + 1] === '\n') i++;
+        row.push(field.trim());
+        rows.push(row);
+        row = [];
+        field = '';
+      } else if (ch === '\n') {
+        row.push(field.trim());
+        rows.push(row);
+        row = [];
+        field = '';
+      } else {
+        field += ch;
+      }
+    }
+  }
+
+  if (field.length > 0 || row.length > 0) {
+    row.push(field.trim());
+    rows.push(row);
+  }
+
+  return rows;
+}
+
 function extractExcelCellString(val: ExcelJS.CellValue): string {
   if (val === null || val === undefined) return '';
   if (typeof val === 'string') return val.trim();
@@ -678,10 +776,15 @@ function extractExcelCellNumber(val: ExcelJS.CellValue): number | null {
     .replace(/^rp\.?\s*/i, '')
     .replace(/\s+/g, '');
   if (!str) return null;
+
   let normalized = str;
-  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(str)) {
+  if (/^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(str)) {
+    // Format US/CSV ribuan koma: "82,000" -> 82000, "1,134,000.5" -> 1134000.5
+    normalized = str.replace(/,/g, '');
+  } else if (/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(str)) {
+    // Format Indonesia ribuan titik: "82.000" -> 82000, "1.134.000,5" -> 1134000.5
     normalized = str.replace(/\./g, '').replace(',', '.');
-  } else if (/^\d+(,\d+)$/.test(str)) {
+  } else if (/^-?\d+(,\d+)$/.test(str)) {
     normalized = str.replace(',', '.');
   } else {
     normalized = str.replace(/,/g, '');
@@ -718,6 +821,176 @@ function deriveCategoryPrefix(categoryName: string, usedPrefixes: Set<string>): 
   }
   usedPrefixes.add(candidate);
   return candidate;
+}
+
+/**
+ * Mengunduh template CSV sesuai format Laporan Asset Barang (sama persis dengan ASET DES26.csv):
+ * Kategori : <Nama Kategori>
+ * No,Kode / Produk,,,Stok,Satuan,Harga Beli,,,Sub total
+ * 1,8999932456781 | Nama Produk,,,10,PCS,"15,000",,,"150,000"
+ */
+export function downloadAssetReportCsvTemplate(opts: {
+  categories: Category[];
+  settings?: AppSettings;
+}): void {
+  const coopName = (opts.settings?.cooperativeName || OFFICIAL_COOP_NAME).toUpperCase();
+  const address = (opts.settings?.address || 'Jl. Raya Koperasi No. 1').replace(/\r?\n/g, ' ');
+  const phone = opts.settings?.phone || '-';
+  const todayStr = new Date().toISOString().slice(0, 10);
+
+  const sampleCats =
+    opts.categories.filter((c) => c.isActive).slice(0, 2).map((c) => c.name);
+  const cat1 = sampleCats[0] || 'Beras';
+  const cat2 = sampleCats[1] || 'Kebutuhan Pokok';
+
+  const lines: string[] = [
+    [ '', '', '', coopName, '', '', '', '', `${todayStr}/admin`, '' ].map(escapeCsvField).join(','),
+    `,,,"${address.replace(/"/g, '""')}\n",,,,,,`,
+    ',,,,,,,,,',
+    ',,,,,,,,,',
+    [ '', '', '', phone, '', '', '', '', '', '' ].map(escapeCsvField).join(','),
+    ',,,,,,,,,',
+    ',,,,,,,,,',
+    'Laporan Asset Barang,,,,,,,,,',
+    ',,,,,,,,,',
+    `Kategori : ${cat1},,,,,,,,,`,
+    'No,Kode / Produk,,,Stok,Satuan,Harga Beli,,,Sub total',
+    ',,,,,,,,,',
+    `1,8999932456796 | Contoh Barang Pertama,,,10,PCS,"${formatUsThousands(15000)}",,,"${formatUsThousands(150000)}"`,
+    `2, | Contoh Barang Tanpa Barcode (Kode Otomatis),,,5,BOTOL,"${formatUsThousands(12500)}",,,"${formatUsThousands(62500)}"`,
+    ',,,,,,Sub Total :,,,"Rp212,500"',
+    ',,,,,,,,,',
+    `Kategori : ${cat2},,,,,,,,,`,
+    'No,Kode / Produk,,,Stok,Satuan,Harga Beli,,,Sub total',
+    ',,,,,,,,,',
+    `1,8993093665480 | Contoh Barang Kedua,,,0,KG,"${formatUsThousands(18000)}",,,0`,
+    ',,,,,,Sub Total :,,,"Rp0"',
+    ',,,,,,,,,',
+    ',,,,,,Total Aset :,,,"Rp212,500"',
+  ];
+
+  triggerCsvDownload(
+    lines.join('\r\n'),
+    'Template_Tambah_Barang_Format_Aset_Koperasi_Marga_Wiyata_Makmur.csv'
+  );
+}
+
+/**
+ * Mengunduh template Excel (.xlsx) dengan layout Laporan Asset Barang
+ * (persis struktur Kategori : ..., No | Kode / Produk | Stok | Satuan | Harga Beli | Sub total)
+ */
+export async function downloadAssetReportXlsxTemplate(opts: {
+  categories: Category[];
+  settings?: AppSettings;
+}): Promise<void> {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = OFFICIAL_COOP_NAME;
+
+  const ws = wb.addWorksheet('Laporan_Asset_Barang');
+  const coopName = (opts.settings?.cooperativeName || OFFICIAL_COOP_NAME).toUpperCase();
+  const address = opts.settings?.address || 'Jl. Raya Koperasi No. 1';
+  const phone = opts.settings?.phone || '-';
+  const todayStr = new Date().toISOString().slice(0, 10);
+
+  ws.getCell('D1').value = coopName;
+  ws.getCell('D1').font = { name: 'Calibri', size: 12, bold: true, color: { argb: 'FF142D50' } };
+  ws.getCell('I1').value = `${todayStr}/admin`;
+  ws.getCell('I1').font = { name: 'Calibri', size: 9, color: { argb: 'FF64748B' } };
+  ws.getCell('D2').value = address;
+  ws.getCell('D5').value = phone;
+  ws.getCell('A8').value = 'Laporan Asset Barang';
+  ws.getCell('A8').font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FF142D50' } };
+
+  const activeCats = opts.categories.filter((c) => c.isActive);
+  const cat1 = activeCats[0]?.name || 'Beras';
+  const cat2 = activeCats[1]?.name || 'Kebutuhan Pokok';
+
+  const sections: Array<{
+    category: string;
+    items: Array<{ no: number; prod: string; stock: number; unit: string; price: number }>;
+  }> = [
+    {
+      category: cat1,
+      items: [
+        { no: 1, prod: '8999932456796 | Contoh Barang Pertama', stock: 10, unit: 'PCS', price: 15000 },
+        { no: 2, prod: 'Contoh Barang Tanpa Barcode (Kode Otomatis)', stock: 5, unit: 'BOTOL', price: 12500 },
+      ],
+    },
+    {
+      category: cat2,
+      items: [
+        { no: 1, prod: '8993093665480 | Contoh Barang Kedua', stock: 0, unit: 'KG', price: 18000 },
+      ],
+    },
+  ];
+
+  let rIdx = 10;
+  let grandTotal = 0;
+
+  sections.forEach((sec) => {
+    const catRow = ws.getRow(rIdx++);
+    catRow.getCell(1).value = `Kategori : ${sec.category}`;
+    catRow.getCell(1).font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FF142D50' } };
+
+    const hdrRow = ws.getRow(rIdx++);
+    hdrRow.getCell(1).value = 'No';
+    hdrRow.getCell(2).value = 'Kode / Produk';
+    hdrRow.getCell(5).value = 'Stok';
+    hdrRow.getCell(6).value = 'Satuan';
+    hdrRow.getCell(7).value = 'Harga Beli';
+    hdrRow.getCell(10).value = 'Sub total';
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].forEach((c) => {
+      const cell = hdrRow.getCell(c);
+      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF142D50' } };
+    });
+
+    rIdx++; // spacer row
+
+    let subTotal = 0;
+    sec.items.forEach((item) => {
+      const row = ws.getRow(rIdx++);
+      const rowVal = item.stock * item.price;
+      subTotal += rowVal;
+      grandTotal += rowVal;
+
+      row.getCell(1).value = item.no;
+      row.getCell(2).value = item.prod;
+      row.getCell(5).value = item.stock;
+      row.getCell(5).numFmt = '#,##0';
+      row.getCell(6).value = item.unit;
+      row.getCell(7).value = item.price;
+      row.getCell(7).numFmt = '#,##0';
+      row.getCell(10).value = rowVal;
+      row.getCell(10).numFmt = '#,##0';
+    });
+
+    const subRow = ws.getRow(rIdx++);
+    subRow.getCell(7).value = 'Sub Total :';
+    subRow.getCell(7).font = { bold: true };
+    subRow.getCell(10).value = subTotal;
+    subRow.getCell(10).font = { bold: true };
+    subRow.getCell(10).numFmt = '"Rp"#,##0';
+
+    rIdx++; // spacer
+  });
+
+  const totRow = ws.getRow(rIdx);
+  totRow.getCell(7).value = 'Total Aset :';
+  totRow.getCell(7).font = { bold: true, color: { argb: 'FF142D50' } };
+  totRow.getCell(10).value = grandTotal;
+  totRow.getCell(10).font = { bold: true, color: { argb: 'FF142D50' } };
+  totRow.getCell(10).numFmt = '"Rp"#,##0';
+
+  [6, 36, 4, 4, 10, 12, 16, 4, 4, 18].forEach((w, idx) => {
+    ws.getColumn(idx + 1).width = w;
+  });
+
+  const buf = await wb.xlsx.writeBuffer();
+  triggerExcelDownload(
+    buf as ArrayBuffer,
+    'Template_Tambah_Barang_Format_Aset_Koperasi_Marga_Wiyata_Makmur.xlsx'
+  );
 }
 
 export async function downloadItemImportTemplate(opts: {
@@ -965,6 +1238,7 @@ export interface ParsedItemImportRow {
   specifications: string;
   unit: string;
   isNewUnit: boolean;
+  initialStock: number;
   referencePrice: number;
   minStock: number;
   rackLocation: string;
@@ -975,71 +1249,39 @@ export interface ParsedItemImportRow {
   matchedExistingItem?: Item;
 }
 
-export async function parseItemImportExcel(
-  file: File,
+interface RawExtractedImportCandidate {
+  rowNumber: number;
+  rawCode: string;
+  name: string;
+  categoryInput: string;
+  brand: string;
+  modelType: string;
+  specifications: string;
+  unit: string;
+  rawStockVal: ExcelJS.CellValue;
+  rawPriceVal: ExcelJS.CellValue;
+  rawMinStockVal: ExcelJS.CellValue;
+  rackLocation: string;
+  notes: string;
+  rawStatus: string;
+}
+
+function normalizeCellHeader(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/\*/g, '')
+    .replace(/\(.*?\)/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function validateImportCandidates(
+  candidates: RawExtractedImportCandidate[],
   existingItems: Item[],
   existingCategories: Category[],
   registeredUnits: string[],
   opts: { autoCreateCategory: boolean }
-): Promise<ParsedItemImportRow[]> {
-  const wb = new ExcelJS.Workbook();
-  const arrayBuffer = await file.arrayBuffer();
-  await wb.xlsx.load(arrayBuffer);
-
-  const ws = wb.worksheets[0];
-  if (!ws) throw new Error('File Excel tidak memiliki lembar kerja (sheet).');
-
-  let headerRowIdx = 5;
-  let foundHeader = false;
-  const colMap: Record<string, number> = {};
-
-  const normalizeHeader = (s: string) =>
-    s
-      .toLowerCase()
-      .replace(/\*/g, '')
-      .replace(/\(.*?\)/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-  for (let r = 1; r <= Math.min(12, ws.rowCount); r++) {
-    const row = ws.getRow(r);
-    const rowTexts: string[] = [];
-    for (let c = 1; c <= 20; c++) {
-      rowTexts.push(normalizeHeader(extractExcelCellString(row.getCell(c).value)));
-    }
-    const hasName = rowTexts.some((t) => t === 'nama barang' || t === 'nama');
-    const hasCatOrUnit = rowTexts.some(
-      (t) => t === 'kategori barang' || t === 'kategori' || t === 'satuan' || t === 'kode barang'
-    );
-    if (hasName && hasCatOrUnit) {
-      headerRowIdx = r;
-      foundHeader = true;
-      rowTexts.forEach((t, idx) => {
-        if (!t) return;
-        const colNum = idx + 1;
-        if (t === 'kode barang' || t === 'kode') colMap.code = colNum;
-        else if (t === 'nama barang' || t === 'nama') colMap.name = colNum;
-        else if (t === 'kategori barang' || t === 'kategori') colMap.category = colNum;
-        else if (t === 'merek' || t === 'merk') colMap.brand = colNum;
-        else if (t === 'tipe / model' || t === 'tipe' || t === 'model') colMap.modelType = colNum;
-        else if (t === 'spesifikasi lengkap' || t === 'spesifikasi') colMap.specifications = colNum;
-        else if (t === 'satuan' || t === 'unit') colMap.unit = colNum;
-        else if (t.includes('harga')) colMap.referencePrice = colNum;
-        else if (t.includes('stok min') || t === 'min stok') colMap.minStock = colNum;
-        else if (t.includes('lokasi') || t.includes('rak')) colMap.rackLocation = colNum;
-        else if (t === 'keterangan' || t === 'catatan') colMap.notes = colNum;
-        else if (t === 'status' || t === 'status aktif') colMap.status = colNum;
-      });
-      break;
-    }
-  }
-
-  if (!foundHeader) {
-    throw new Error(
-      'Format kolom Excel tidak dikenali. Pastikan menggunakan Template Tambah Barang resmi atau sertakan kolom "Nama Barang", "Kategori Barang", dan "Satuan".'
-    );
-  }
-
+): ParsedItemImportRow[] {
   const existingByCode = new Map<string, Item>();
   const existingBySignature = new Map<string, Item>();
   const usedCodes = new Set<string>();
@@ -1082,60 +1324,46 @@ export async function parseItemImportExcel(
   const seenCodesInFile = new Map<string, number>();
   const seenSignaturesInFile = new Map<string, number>();
 
-  const getVal = (row: ExcelJS.Row, key: string, fallbackCol: number) => {
-    const col = colMap[key] ?? fallbackCol;
-    return row.getCell(col).value;
-  };
-
   const results: ParsedItemImportRow[] = [];
 
-  for (let rowNumber = headerRowIdx + 1; rowNumber <= ws.rowCount; rowNumber++) {
-    const row = ws.getRow(rowNumber);
-
-    const rawCode = extractExcelCellString(getVal(row, 'code', 1)).toUpperCase();
-    const name = extractExcelCellString(getVal(row, 'name', 2));
-    const categoryInput = extractExcelCellString(getVal(row, 'category', 3));
-    const brand = extractExcelCellString(getVal(row, 'brand', 4));
-    const modelType = extractExcelCellString(getVal(row, 'modelType', 5));
-    const specifications = extractExcelCellString(getVal(row, 'specifications', 6));
-    const unit = extractExcelCellString(getVal(row, 'unit', 7)).toUpperCase();
-    const rawPriceVal = getVal(row, 'referencePrice', 8);
-    const rawMinStockVal = getVal(row, 'minStock', 9);
-    const rackLocation = extractExcelCellString(getVal(row, 'rackLocation', 10));
-    const notes = extractExcelCellString(getVal(row, 'notes', 11));
-    const rawStatus = extractExcelCellString(getVal(row, 'status', 12)).toUpperCase();
-
-    // Skip blank template rows
-    if (
-      !rawCode &&
-      !name &&
-      !categoryInput &&
-      !brand &&
-      !modelType &&
-      !specifications &&
-      !unit &&
-      !rackLocation &&
-      !notes
-    ) {
-      continue;
-    }
-
+  for (const c of candidates) {
     const messages: string[] = [];
     let isSkipExists = false;
     let matchedExistingItem: Item | undefined;
 
-    const parsedPrice = extractExcelCellNumber(rawPriceVal);
-    const parsedMinStock = extractExcelCellNumber(rawMinStockVal);
-    const priceStr = extractExcelCellString(rawPriceVal);
-    const minStockStr = extractExcelCellString(rawMinStockVal);
+    const rawCode = c.rawCode.trim().toUpperCase();
+    const name = c.name.trim();
+    const categoryInput = c.categoryInput.trim();
+    const brand = c.brand.trim();
+    const modelType = c.modelType.trim();
+    const specifications = c.specifications.trim();
+    const unit = c.unit.trim().toUpperCase();
+    const rackLocation = c.rackLocation.trim();
+    const notes = c.notes.trim();
+    const rawStatus = c.rawStatus.trim().toUpperCase();
+
+    const parsedStock = extractExcelCellNumber(c.rawStockVal);
+    const stockStr = extractExcelCellString(c.rawStockVal);
+    const initialStock = parsedStock ?? 0;
+
+    if (stockStr && parsedStock === null) {
+      messages.push('Stok harus berupa angka');
+    } else if (initialStock < 0) {
+      messages.push('Stok tidak boleh negatif');
+    }
+
+    const parsedPrice = extractExcelCellNumber(c.rawPriceVal);
+    const parsedMinStock = extractExcelCellNumber(c.rawMinStockVal);
+    const priceStr = extractExcelCellString(c.rawPriceVal);
+    const minStockStr = extractExcelCellString(c.rawMinStockVal);
 
     const referencePrice = parsedPrice ?? 0;
     const minStock = parsedMinStock ?? 5;
 
     if (priceStr && parsedPrice === null) {
-      messages.push('Harga Referensi harus berupa angka');
+      messages.push('Harga Beli / Referensi harus berupa angka');
     } else if (referencePrice < 0) {
-      messages.push('Harga Referensi tidak boleh negatif');
+      messages.push('Harga Beli / Referensi tidak boleh negatif');
     }
 
     if (minStockStr && parsedMinStock === null) {
@@ -1145,9 +1373,21 @@ export async function parseItemImportExcel(
     }
 
     let isActive = true;
-    if (!rawStatus || rawStatus === 'AKTIF' || rawStatus === 'ACTIVE' || rawStatus === 'YA' || rawStatus === 'TRUE') {
+    if (
+      !rawStatus ||
+      rawStatus === 'AKTIF' ||
+      rawStatus === 'ACTIVE' ||
+      rawStatus === 'YA' ||
+      rawStatus === 'TRUE'
+    ) {
       isActive = true;
-    } else if (rawStatus === 'NONAKTIF' || rawStatus === 'NON AKTIF' || rawStatus === 'INACTIVE' || rawStatus === 'TIDAK' || rawStatus === 'FALSE') {
+    } else if (
+      rawStatus === 'NONAKTIF' ||
+      rawStatus === 'NON AKTIF' ||
+      rawStatus === 'INACTIVE' ||
+      rawStatus === 'TIDAK' ||
+      rawStatus === 'FALSE'
+    ) {
       isActive = false;
     } else {
       messages.push('Status harus AKTIF atau NONAKTIF');
@@ -1202,7 +1442,6 @@ export async function parseItemImportExcel(
       }
     }
 
-    // Existing Item Non-Destructive Guard
     if (rawCode) {
       if (rawCode.length < 2 || rawCode.length > 40) {
         messages.push('Kode barang harus 2-40 karakter');
@@ -1219,7 +1458,7 @@ export async function parseItemImportExcel(
         if (prevRow) {
           messages.push(`Duplikat kode barang dengan baris ${prevRow}`);
         } else {
-          seenCodesInFile.set(rawCode, rowNumber);
+          seenCodesInFile.set(rawCode, c.rowNumber);
         }
       }
     } else if (name && resolvedCategoryName && unit) {
@@ -1240,7 +1479,7 @@ export async function parseItemImportExcel(
       if (prevSigRow) {
         messages.push(`Duplikat barang yang sama dengan baris ${prevSigRow}`);
       } else {
-        seenSignaturesInFile.set(sig, rowNumber);
+        seenSignaturesInFile.set(sig, c.rowNumber);
       }
     }
 
@@ -1262,7 +1501,7 @@ export async function parseItemImportExcel(
     }
 
     results.push({
-      rowNumber,
+      rowNumber: c.rowNumber,
       rawCode,
       resolvedCode,
       isAutoCode,
@@ -1277,6 +1516,7 @@ export async function parseItemImportExcel(
       specifications,
       unit,
       isNewUnit: Boolean(unit && !registeredUnitSet.has(unit)),
+      initialStock,
       referencePrice,
       minStock,
       rackLocation,
@@ -1290,3 +1530,299 @@ export async function parseItemImportExcel(
 
   return results;
 }
+
+/**
+ * Parser untuk format Laporan Asset Barang (sesuai ASET DES26.csv):
+ * Kategori : <Nama>
+ * No,Kode / Produk,,,Stok,Satuan,Harga Beli,,,Sub total
+ * 1,8999932456796 | Nama Barang,,,0,sak,"82,000",,,0
+ */
+export function parseAssetReportMatrix(
+  matrix: ExcelJS.CellValue[][]
+): RawExtractedImportCandidate[] {
+  let currentCategory = '';
+  let inSection = false;
+  let colNo = 0;
+  let colProd = 1;
+  let colStock = 4;
+  let colUnit = 5;
+  let colPrice = 6;
+
+  const candidates: RawExtractedImportCandidate[] = [];
+
+  for (let i = 0; i < matrix.length; i++) {
+    const row = matrix[i] || [];
+    const rowStrings = row.map((cell) => extractExcelCellString(cell));
+
+    // Skip total / sub-total lines anywhere in the row
+    const isSummaryRow = rowStrings.some((s) =>
+      /^(sub\s*total|total\s*aset)\s*:?$/i.test(s) ||
+      /^(sub\s*total|total\s*aset)\s*:/i.test(s)
+    );
+    if (isSummaryRow) continue;
+
+    // Detect "Kategori : <Nama Kategori>"
+    const catCell = rowStrings.find((s) => /^kategori\s*:/i.test(s));
+    if (catCell) {
+      const m = catCell.match(/^kategori\s*:\s*(.+)$/i);
+      currentCategory = (m?.[1] || '').trim();
+      inSection = true;
+      continue;
+    }
+
+    // Detect section column header: No | Kode / Produk | Stok | Satuan | Harga Beli | Sub total
+    const normalizedRow = rowStrings.map(normalizeCellHeader);
+    const prodHeaderIdx = normalizedRow.findIndex(
+      (h) =>
+        h === 'kode / produk' ||
+        h === 'kode/produk' ||
+        h === 'kode / nama barang' ||
+        h === 'produk'
+    );
+    const hasStockOrUnitHeader = normalizedRow.some(
+      (h) => h === 'stok' || h === 'satuan' || h === 'harga beli'
+    );
+    if (prodHeaderIdx >= 0 && hasStockOrUnitHeader) {
+      inSection = true;
+      const idxNo = normalizedRow.findIndex((h) => h === 'no');
+      const idxStock = normalizedRow.findIndex((h) => h === 'stok');
+      const idxUnit = normalizedRow.findIndex((h) => h === 'satuan');
+      const idxPrice = normalizedRow.findIndex((h) => h === 'harga beli' || h === 'harga');
+
+      if (idxNo >= 0) colNo = idxNo;
+      colProd = prodHeaderIdx;
+      if (idxStock >= 0) colStock = idxStock;
+      if (idxUnit >= 0) colUnit = idxUnit;
+      if (idxPrice >= 0) colPrice = idxPrice;
+      continue;
+    }
+
+    if (!inSection) continue;
+
+    const noVal = (rowStrings[colNo] || '').trim();
+    const prodVal = (rowStrings[colProd] || '').trim();
+    const stockVal = row[colStock] ?? null;
+    const unitVal = (rowStrings[colUnit] || '').trim();
+    const priceVal = row[colPrice] ?? null;
+
+    const stockText = (rowStrings[colStock] || '').trim();
+    const priceText = (rowStrings[colPrice] || '').trim();
+
+    // Skip blank separator rows
+    if (!noVal && !prodVal && !stockText && !unitVal && !priceText) {
+      continue;
+    }
+
+    // Skip header/report title stray text without item content
+    if (!prodVal && !unitVal) continue;
+
+    let rawCode = '';
+    let name = prodVal;
+    const pipeIdx = prodVal.indexOf('|');
+    if (pipeIdx >= 0) {
+      rawCode = prodVal.slice(0, pipeIdx).trim();
+      name = prodVal.slice(pipeIdx + 1).trim();
+    }
+
+    candidates.push({
+      rowNumber: i + 1,
+      rawCode,
+      name,
+      categoryInput: currentCategory,
+      brand: '',
+      modelType: '',
+      specifications: '',
+      unit: unitVal,
+      rawStockVal: stockVal,
+      rawPriceVal: priceVal,
+      rawMinStockVal: 5,
+      rackLocation: '',
+      notes: '',
+      rawStatus: 'AKTIF',
+    });
+  }
+
+  return candidates;
+}
+
+function isAssetReportMatrix(matrix: ExcelJS.CellValue[][]): boolean {
+  const limit = Math.min(matrix.length, 40);
+  for (let i = 0; i < limit; i++) {
+    const rowStrings = (matrix[i] || []).map((c) => extractExcelCellString(c));
+    if (rowStrings.some((s) => /^kategori\s*:/i.test(s))) {
+      return true;
+    }
+    if (
+      rowStrings.some((s) => {
+        const norm = normalizeCellHeader(s);
+        return norm === 'kode / produk' || norm === 'kode/produk';
+      })
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseTabularImportMatrix(
+  matrix: ExcelJS.CellValue[][]
+): RawExtractedImportCandidate[] {
+  let headerIdx = -1;
+  const colMap: Record<string, number> = {};
+
+  for (let r = 0; r < Math.min(12, matrix.length); r++) {
+    const rowTexts = (matrix[r] || []).map((c) =>
+      normalizeCellHeader(extractExcelCellString(c))
+    );
+    const hasName = rowTexts.some((t) => t === 'nama barang' || t === 'nama');
+    const hasCatOrUnit = rowTexts.some(
+      (t) => t === 'kategori barang' || t === 'kategori' || t === 'satuan' || t === 'kode barang'
+    );
+    if (hasName && hasCatOrUnit) {
+      headerIdx = r;
+      rowTexts.forEach((t, idx) => {
+        if (!t) return;
+        if (t === 'kode barang' || t === 'kode') colMap.code = idx;
+        else if (t === 'nama barang' || t === 'nama') colMap.name = idx;
+        else if (t === 'kategori barang' || t === 'kategori') colMap.category = idx;
+        else if (t === 'merek' || t === 'merk') colMap.brand = idx;
+        else if (t === 'tipe / model' || t === 'tipe' || t === 'model') colMap.modelType = idx;
+        else if (t === 'spesifikasi lengkap' || t === 'spesifikasi') colMap.specifications = idx;
+        else if (t === 'satuan' || t === 'unit') colMap.unit = idx;
+        else if (t === 'stok' || t === 'stok awal') colMap.stock = idx;
+        else if (t.includes('harga')) colMap.referencePrice = idx;
+        else if (t.includes('stok min') || t === 'min stok') colMap.minStock = idx;
+        else if (t.includes('lokasi') || t.includes('rak')) colMap.rackLocation = idx;
+        else if (t === 'keterangan' || t === 'catatan') colMap.notes = idx;
+        else if (t === 'status' || t === 'status aktif') colMap.status = idx;
+      });
+      break;
+    }
+  }
+
+  if (headerIdx < 0) {
+    throw new Error(
+      'Format file tidak dikenali. Gunakan format CSV/Excel Laporan Asset Barang ("Kategori : ..." dan "No | Kode / Produk | Stok | Satuan | Harga Beli") atau Template Tambah Barang resmi.'
+    );
+  }
+
+  const candidates: RawExtractedImportCandidate[] = [];
+  for (let r = headerIdx + 1; r < matrix.length; r++) {
+    const row = matrix[r] || [];
+    const get = (key: string, fallback: number): ExcelJS.CellValue =>
+      row[colMap[key] ?? fallback] ?? null;
+
+    const rawCode = extractExcelCellString(get('code', 0));
+    const name = extractExcelCellString(get('name', 1));
+    const categoryInput = extractExcelCellString(get('category', 2));
+    const brand = extractExcelCellString(get('brand', 3));
+    const modelType = extractExcelCellString(get('modelType', 4));
+    const specifications = extractExcelCellString(get('specifications', 5));
+    const unit = extractExcelCellString(get('unit', 6));
+    const rawStockVal = colMap.stock !== undefined ? row[colMap.stock] ?? 0 : 0;
+    const rawPriceVal = get('referencePrice', 7);
+    const rawMinStockVal = get('minStock', 8);
+    const rackLocation = extractExcelCellString(get('rackLocation', 9));
+    const notes = extractExcelCellString(get('notes', 10));
+    const rawStatus = extractExcelCellString(get('status', 11));
+
+    if (
+      !rawCode &&
+      !name &&
+      !categoryInput &&
+      !brand &&
+      !modelType &&
+      !specifications &&
+      !unit &&
+      !rackLocation &&
+      !notes
+    ) {
+      continue;
+    }
+
+    candidates.push({
+      rowNumber: r + 1,
+      rawCode,
+      name,
+      categoryInput,
+      brand,
+      modelType,
+      specifications,
+      unit,
+      rawStockVal,
+      rawPriceVal,
+      rawMinStockVal,
+      rackLocation,
+      notes,
+      rawStatus,
+    });
+  }
+
+  return candidates;
+}
+
+export function parseItemImportMatrix(
+  matrix: ExcelJS.CellValue[][],
+  existingItems: Item[],
+  existingCategories: Category[],
+  registeredUnits: string[],
+  opts: { autoCreateCategory: boolean }
+): ParsedItemImportRow[] {
+  const candidates = isAssetReportMatrix(matrix)
+    ? parseAssetReportMatrix(matrix)
+    : parseTabularImportMatrix(matrix);
+
+  return validateImportCandidates(
+    candidates,
+    existingItems,
+    existingCategories,
+    registeredUnits,
+    opts
+  );
+}
+
+export async function parseItemImportExcel(
+  file: File,
+  existingItems: Item[],
+  existingCategories: Category[],
+  registeredUnits: string[],
+  opts: { autoCreateCategory: boolean }
+): Promise<ParsedItemImportRow[]> {
+  const isCsv =
+    file.name.toLowerCase().endsWith('.csv') ||
+    file.type.toLowerCase().includes('csv') ||
+    file.type.toLowerCase() === 'text/plain';
+
+  let matrix: ExcelJS.CellValue[][] = [];
+
+  if (isCsv) {
+    const text = await file.text();
+    matrix = parseCsvMatrix(text);
+  } else {
+    const wb = new ExcelJS.Workbook();
+    const arrayBuffer = await file.arrayBuffer();
+    await wb.xlsx.load(arrayBuffer);
+
+    const ws = wb.worksheets[0];
+    if (!ws) throw new Error('File Excel tidak memiliki lembar kerja (sheet).');
+
+    const maxCols = Math.max(ws.columnCount || 0, 14);
+    for (let r = 1; r <= ws.rowCount; r++) {
+      const row = ws.getRow(r);
+      const rowArr: ExcelJS.CellValue[] = [];
+      for (let c = 1; c <= maxCols; c++) {
+        rowArr.push(row.getCell(c).value);
+      }
+      matrix.push(rowArr);
+    }
+  }
+
+  return parseItemImportMatrix(
+    matrix,
+    existingItems,
+    existingCategories,
+    registeredUnits,
+    opts
+  );
+}
+
