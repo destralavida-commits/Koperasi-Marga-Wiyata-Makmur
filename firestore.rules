@@ -443,7 +443,7 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isAdmin() && isValidId(itemId) && existing().hasTransactions == false;
+      allow delete: if isAdmin() && isValidId(itemId);
     }
 
     // =========================================================================
@@ -476,11 +476,11 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reversedByTransactionId', 'reversalReason', 'updatedAt']);
 
-      allow delete: if false;
+      allow delete: if isAdmin() && isValidId(transactionId);
     }
 
     // =========================================================================
-    // 5. transaction_details (Immutable ledger line items)
+    // 5. transaction_details (Immutable updates; Admin may delete during full reset)
     // =========================================================================
     match /transaction_details/{detailId} {
       allow get: if isStaffOrAdmin() && isValidId(detailId);
@@ -494,11 +494,12 @@ service cloud.firestore {
         && existsAfter(/databases/$(database)/documents/transactions/$(incoming().transactionId))
         && existsAfter(/databases/$(database)/documents/items/$(incoming().itemId));
 
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(detailId);
     }
 
     // =========================================================================
-    // 6. inventory_movements (Immutable stock ledger)
+    // 6. inventory_movements (Immutable updates; Admin may delete during full reset)
     // =========================================================================
     match /inventory_movements/{movementId} {
       allow get: if isStaffOrAdmin() && isValidId(movementId);
@@ -512,7 +513,8 @@ service cloud.firestore {
         && existsAfter(/databases/$(database)/documents/transactions/$(incoming().transactionId))
         && existsAfter(/databases/$(database)/documents/items/$(incoming().itemId));
 
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(movementId);
     }
 
     // =========================================================================
@@ -543,7 +545,7 @@ service cloud.firestore {
         && incoming().approvedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['approvalStatus', 'approvedByUid', 'approvedByName', 'approvedAt', 'transactionId']);
 
-      allow delete: if false;
+      allow delete: if isAdmin() && isValidId(adjustmentId);
     }
 
     // =========================================================================

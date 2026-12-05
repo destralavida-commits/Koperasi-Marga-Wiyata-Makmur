@@ -8,6 +8,7 @@ import {
   Trash2,
   FolderKanban,
   FileSpreadsheet,
+  RotateCcw,
   X,
   ArrowUpDown,
 } from 'lucide-react';
@@ -23,6 +24,7 @@ import {
 import {
   createItem,
   deleteUnusedItem,
+  deleteUnusedItemsBatch,
   removeCategory,
   saveCategory,
   toggleItemActive,
@@ -30,13 +32,14 @@ import {
 } from '../lib/inventoryEngine';
 import { Category, Item } from '../types/inventory';
 import { ItemExcelImportModal } from './ItemExcelImportModal';
+import { ResetAllItemsModal } from './ResetAllItemsModal';
 
 interface ItemsViewProps {
   openAddTrigger?: number;
 }
 
 export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
-  const { profile, items, categories, settings } = useAuth();
+  const { profile, items, categories, transactions, settings } = useAuth();
   const { showToast, confirmAction } = useToast();
   const isAdmin = profile?.role === 'ADMIN';
 
@@ -54,6 +57,9 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
   const [detailItem, setDetailItem] = useState<Item | null>(null);
   const [catModalOpen, setCatModalOpen] = useState(false);
   const [excelModalOpen, setExcelModalOpen] = useState(false);
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [deletingBatch, setDeletingBatch] = useState(false);
 
   // Item form state
   const [formCode, setFormCode] = useState('');
@@ -256,25 +262,119 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
 
   const handleDeleteItem = async (item: Item) => {
     if (item.hasTransactions) {
-      showToast(
-        'warning',
-        'Tidak Dapat Dihapus Permanen',
-        'Barang sudah memiliki riwayat transaksi. Gunakan Nonaktifkan Barang.'
-      );
+      if (item.isActive) {
+        const deactivateOk = await confirmAction({
+          title: 'Barang Memiliki Riwayat Transaksi',
+          message: `Barang "${item.code} - ${item.name}" sudah memiliki riwayat transaksi sehingga tidak dapat dihapus permanen demi menjaga keutuhan laporan stok. Apakah Anda ingin menonaktifkan barang ini agar tidak muncul pada transaksi baru?`,
+          confirmLabel: 'Nonaktifkan Barang',
+        });
+        if (!deactivateOk) return;
+        try {
+          await toggleItemActive(actor, item);
+          showToast('success', 'Barang Dinonaktifkan', `${item.name} telah dinonaktifkan.`);
+        } catch (err) {
+          showToast('error', 'Gagal Menonaktifkan', translateFirestoreError(err));
+        }
+      } else {
+        showToast(
+          'warning',
+          'Tidak Dapat Dihapus Permanen',
+          'Barang ini sudah berstatus Nonaktif dan memiliki riwayat transaksi sehingga arsipnya tetap dipertahankan untuk keutuhan laporan.'
+        );
+      }
       return;
     }
+
     const ok = await confirmAction({
       title: 'Hapus Barang Permanen?',
-      message: `Barang "${item.code} - ${item.name}" belum memiliki transaksi dan akan dihapus permanen.`,
+      message: `Barang "${item.code} - ${item.name}" belum memiliki transaksi dan akan dihapus permanen dari Master Data Barang.`,
       confirmLabel: 'Hapus Permanen',
       destructive: true,
     });
     if (!ok) return;
     try {
       await deleteUnusedItem(actor, item);
-      showToast('success', 'Barang Dihapus');
+      setSelectedIds((prev) => prev.filter((id) => id !== item.id));
+      if (editingItem?.id === item.id) setItemModalOpen(false);
+      if (detailItem?.id === item.id) setDetailItem(null);
+      showToast('success', 'Barang Dihapus', `${item.code} - ${item.name} telah dihapus.`);
     } catch (err) {
       showToast('error', 'Gagal Menghapus', translateFirestoreError(err));
+    }
+  };
+
+  const selectedItems = useMemo(
+    () => items.filter((it) => selectedIds.includes(it.id)),
+    [items, selectedIds]
+  );
+  const selectedDeletableCount = useMemo(
+    () => selectedItems.filter((it) => !it.hasTransactions).length,
+    [selectedItems]
+  );
+  const filteredDeletableItems = useMemo(
+    () => filteredItems.filter((it) => !it.hasTransactions),
+    [filteredItems]
+  );
+
+  const toggleSelectItem = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const pagedIds = pagedItems.map((it) => it.id);
+  const allPagedSelected =
+    pagedIds.length > 0 && pagedIds.every((id) => selectedIds.includes(id));
+
+  const toggleSelectAllOnPage = () => {
+    if (allPagedSelected) {
+      setSelectedIds((prev) => prev.filter((id) => !pagedIds.includes(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...pagedIds])));
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    if (selectedItems.length === 0) return;
+    if (selectedDeletableCount === 0) {
+      showToast(
+        'warning',
+        'Tidak Dapat Dihapus Permanen',
+        'Semua barang yang dipilih sudah memiliki riwayat transaksi. Gunakan tombol Nonaktifkan Barang pada masing-masing barang.'
+      );
+      return;
+    }
+
+    const skippedCount = selectedItems.length - selectedDeletableCount;
+    const ok = await confirmAction({
+      title: `Hapus ${selectedDeletableCount} Barang Terpilih?`,
+      message: `Sebanyak ${selectedDeletableCount} barang yang belum memiliki transaksi akan dihapus permanen.${
+        skippedCount > 0
+          ? ` (${skippedCount} barang yang sudah memiliki riwayat transaksi akan dilewati.)`
+          : ''
+      }`,
+      confirmLabel: `Hapus ${selectedDeletableCount} Barang`,
+      destructive: true,
+    });
+    if (!ok) return;
+
+    setDeletingBatch(true);
+    try {
+      const res = await deleteUnusedItemsBatch(actor, selectedItems);
+      setSelectedIds([]);
+      showToast(
+        'success',
+        'Barang Berhasil Dihapus',
+        `${res.deletedCount} barang berhasil dihapus permanen.${
+          res.skippedWithTxCount > 0
+            ? ` ${res.skippedWithTxCount} barang bertransaksi dilewati.`
+            : ''
+        }`
+      );
+    } catch (err) {
+      showToast('error', 'Gagal Menghapus Barang', translateFirestoreError(err));
+    } finally {
+      setDeletingBatch(false);
     }
   };
 
@@ -360,6 +460,16 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
               <FileSpreadsheet className="w-4 h-4 text-[#18A6A0]" />
               Tambah dari Excel
             </button>
+            {(items.length > 0 || transactions.length > 0) && (
+              <button
+                type="button"
+                onClick={() => setResetModalOpen(true)}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-xs sm:text-sm font-semibold text-red-700 transition-colors whitespace-nowrap"
+              >
+                <RotateCcw className="w-4 h-4" />
+                Reset Semua Barang
+              </button>
+            )}
             <button
               type="button"
               onClick={openNewItemModal}
@@ -449,6 +559,50 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
         </button>
       </div>
 
+      {/* Bulk Selection Bar */}
+      {isAdmin && selectedIds.length > 0 && (
+        <div className="bg-red-50/80 border border-red-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-xs text-[#142D50]">
+            <span className="font-bold">{selectedItems.length} barang dipilih</span>
+            {selectedItems.length !== selectedDeletableCount && (
+              <span className="text-slate-600 ml-2">
+                ({selectedDeletableCount} dapat dihapus permanen,{' '}
+                {selectedItems.length - selectedDeletableCount} sudah bertransaksi)
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {filteredDeletableItems.length > selectedDeletableCount && (
+              <button
+                type="button"
+                onClick={() => setSelectedIds(filteredDeletableItems.map((it) => it.id))}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-[#142D50] hover:bg-slate-50"
+              >
+                Pilih Semua yang Bisa Dihapus ({filteredDeletableItems.length})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSelectedIds([])}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-600 hover:bg-slate-50"
+            >
+              Batal Pilih
+            </button>
+            <button
+              type="button"
+              disabled={deletingBatch || selectedDeletableCount === 0}
+              onClick={handleBulkDelete}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              {deletingBatch
+                ? 'Menghapus...'
+                : `Hapus Terpilih (${selectedDeletableCount})`}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Table */}
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xs">
         {pagedItems.length === 0 ? (
@@ -465,6 +619,17 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
                 <tr>
+                  {isAdmin && (
+                    <th className="py-3 pl-4 pr-2 w-9">
+                      <input
+                        type="checkbox"
+                        checked={allPagedSelected}
+                        onChange={toggleSelectAllOnPage}
+                        title="Pilih semua pada halaman ini"
+                        className="rounded border-slate-300 text-[#2878C8]"
+                      />
+                    </th>
+                  )}
                   <th className="py-3 px-4 font-semibold cursor-pointer" onClick={() => { setSortBy('code'); setSortAsc((v) => !v); }}>
                     Kode
                   </th>
@@ -484,7 +649,23 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {pagedItems.map((item) => (
-                  <tr key={item.id} className="hover:bg-slate-50/80">
+                  <tr
+                    key={item.id}
+                    className={`hover:bg-slate-50/80 ${
+                      selectedIds.includes(item.id) ? 'bg-blue-50/40' : ''
+                    }`}
+                  >
+                    {isAdmin && (
+                      <td className="py-3 pl-4 pr-2">
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.includes(item.id)}
+                          onChange={() => toggleSelectItem(item.id)}
+                          aria-label={`Pilih ${item.name}`}
+                          className="rounded border-slate-300 text-[#2878C8]"
+                        />
+                      </td>
+                    )}
                     <td className="py-3 px-4 font-mono font-semibold text-[#142D50] whitespace-nowrap">
                       {item.code}
                     </td>
@@ -550,16 +731,22 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
                             >
                               <Power className="w-4 h-4" />
                             </button>
-                            {!item.hasTransactions && (
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteItem(item)}
-                                title="Hapus Permanen"
-                                className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 hover:bg-red-50"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteItem(item)}
+                              title={
+                                item.hasTransactions
+                                  ? 'Sudah bertransaksi (klik untuk info / nonaktifkan)'
+                                  : 'Hapus Barang Permanen'
+                              }
+                              className={`p-1.5 rounded-lg ${
+                                item.hasTransactions
+                                  ? 'text-slate-300 hover:text-amber-600 hover:bg-amber-50'
+                                  : 'text-slate-500 hover:text-red-600 hover:bg-red-50'
+                              }`}
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
                           </>
                         )}
                       </div>
@@ -788,21 +975,35 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
                 </div>
               </div>
 
-              <div className="pt-4 border-t border-slate-100 flex items-center justify-end gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setItemModalOpen(false)}
-                  className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
-                >
-                  Batal
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingItem}
-                  className="px-4 py-2 rounded-lg bg-[#2878C8] hover:bg-[#1e60a3] text-white text-sm font-semibold disabled:opacity-60"
-                >
-                  {savingItem ? 'Menyimpan...' : 'Simpan Data Barang'}
-                </button>
+              <div className="pt-4 border-t border-slate-100 flex items-center justify-between gap-2.5">
+                <div>
+                  {editingItem && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteItem(editingItem)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 text-xs sm:text-sm font-semibold"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      Hapus Barang
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setItemModalOpen(false)}
+                    className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingItem}
+                    className="px-4 py-2 rounded-lg bg-[#2878C8] hover:bg-[#1e60a3] text-white text-sm font-semibold disabled:opacity-60"
+                  >
+                    {savingItem ? 'Menyimpan...' : 'Simpan Data Barang'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>
@@ -873,6 +1074,18 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
                 <span>Dibuat: {formatDateTimeID(detailItem.createdAt)}</span>
                 <span>Diperbarui: {formatDateTimeID(detailItem.updatedAt)}</span>
               </div>
+              {isAdmin && (
+                <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteItem(detailItem)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 text-xs font-semibold"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {detailItem.hasTransactions ? 'Nonaktifkan / Hapus' : 'Hapus Barang'}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1031,6 +1244,15 @@ export const ItemsView: React.FC<ItemsViewProps> = ({ openAddTrigger }) => {
       <ItemExcelImportModal
         isOpen={excelModalOpen}
         onClose={() => setExcelModalOpen(false)}
+      />
+
+      {/* Modal Reset & Kosongkan Semua Barang */}
+      <ResetAllItemsModal
+        isOpen={resetModalOpen}
+        onClose={() => {
+          setResetModalOpen(false);
+          setSelectedIds([]);
+        }}
       />
     </div>
   );

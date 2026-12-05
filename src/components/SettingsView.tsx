@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Upload, Save, Plus, X, Download } from 'lucide-react';
+import { Upload, Save, Plus, X, Download, RotateCcw } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from './ToastProvider';
 import { CooperativeLogo } from './CooperativeLogo';
+import { ResetAllItemsModal } from './ResetAllItemsModal';
 import {
   DEFAULT_COOP_LOGO_URL,
   OFFICIAL_APP_TITLE,
@@ -48,6 +49,7 @@ export const SettingsView: React.FC = () => {
   const [lowStockAlertEnabled, setLowStockAlertEnabled] = useState(settings.lowStockAlertEnabled);
   const [uploadingLogo, setUploadingLogo] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [resetModalOpen, setResetModalOpen] = useState(false);
 
   useEffect(() => {
     setCoopName(settings.cooperativeName || OFFICIAL_COOP_NAME);
@@ -460,6 +462,30 @@ export const SettingsView: React.FC = () => {
           Unduh Cadangan Data
         </button>
       </section>
+
+      {/* Reset & Kosongkan Data Barang Gudang */}
+      <section className="bg-red-50/50 rounded-xl border border-red-200 p-6 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h3 className="text-sm font-bold text-red-800">Reset & Kosongkan Semua Barang</h3>
+          <p className="text-xs text-red-700/80 mt-0.5">
+            Menghapus seluruh master data barang (baik yang sudah bertransaksi maupun belum) beserta riwayat transaksi, mutasi stok, dan penyesuaian stok.
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={items.length === 0 && transactions.length === 0}
+          onClick={() => setResetModalOpen(true)}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 disabled:opacity-40"
+        >
+          <RotateCcw className="w-4 h-4" />
+          Reset Semua Barang
+        </button>
+      </section>
+
+      <ResetAllItemsModal
+        isOpen={resetModalOpen}
+        onClose={() => setResetModalOpen(false)}
+      />
     </div>
   );
 };

@@ -76,9 +76,10 @@ export const DIRTY_DOZEN_CASES = [
   },
   {
     id: 'DD-09',
-    name: 'Silent Transaction Deletion',
+    name: 'Unauthorized Transaction Deletion by Petugas',
     collection: 'transactions',
     operation: 'delete',
+    actor: { uid: 'petugas_1', email: 'petugas@koperasi.id', email_verified: true, role: 'PETUGAS' },
     expected: 'PERMISSION_DENIED',
   },
   {

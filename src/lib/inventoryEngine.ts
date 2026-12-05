@@ -282,15 +282,142 @@ export async function deleteUnusedItem(actor: ActorInfo, item: Item): Promise<vo
   }
   const path = `items/${item.id}`;
   try {
-    await deleteDoc(doc(db, 'items', item.id));
-    await setDoc(
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'items', item.id));
+    batch.set(
       doc(db, 'audit_logs', makeSafeId('LOG')),
       buildAuditPayload(actor, 'HAPUS_BARANG', 'item', item.id, `Menghapus barang belum bertransaksi ${item.code} - ${item.name}`, {
         beforeData: { code: item.code, name: item.name },
       })
     );
+    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteUnusedItemsBatch(
+  actor: ActorInfo,
+  itemsToDelete: Item[]
+): Promise<{ deletedCount: number; skippedWithTxCount: number }> {
+  const deletable = itemsToDelete.filter((it) => !it.hasTransactions);
+  const skippedWithTxCount = itemsToDelete.length - deletable.length;
+  if (deletable.length === 0) {
+    throw new Error(
+      'Semua barang yang dipilih sudah memiliki riwayat transaksi sehingga tidak dapat dihapus permanen. Gunakan fitur Nonaktifkan Barang.'
+    );
+  }
+
+  try {
+    for (let i = 0; i < deletable.length; i += 400) {
+      const chunk = deletable.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        batch.delete(doc(db, 'items', item.id));
+      }
+      batch.set(
+        doc(db, 'audit_logs', makeSafeId('LOG')),
+        buildAuditPayload(
+          actor,
+          'HAPUS_BARANG_MASSAL',
+          'item',
+          makeSafeId('DEL'),
+          `Menghapus ${chunk.length} barang yang belum memiliki riwayat transaksi`,
+          {
+            beforeData: {
+              jumlahDihapus: chunk.length,
+              contohKode: chunk.slice(0, 15).map((x) => `${x.code} (${x.name})`),
+            },
+          }
+        )
+      );
+      await batch.commit();
+    }
+    return { deletedCount: deletable.length, skippedWithTxCount };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, 'items/batch_delete');
+  }
+}
+
+export interface ResetWarehouseResult {
+  deletedItems: number;
+  deletedTransactions: number;
+  deletedDetails: number;
+  deletedMovements: number;
+  deletedAdjustments: number;
+  deletedCategories: number;
+}
+
+export async function resetAllWarehouseItemsAndTransactions(
+  actor: ActorInfo,
+  opts?: { includeCategories?: boolean }
+): Promise<ResetWarehouseResult> {
+  if (actor.role !== 'ADMIN') {
+    throw new Error('Hanya Admin yang dapat melakukan reset dan pengosongan seluruh data barang.');
+  }
+
+  try {
+    const queries = [
+      getDocs(query(collection(db, 'transaction_details'), where('warehouseId', '==', 'MAIN_GUDANG'))),
+      getDocs(query(collection(db, 'inventory_movements'), where('warehouseId', '==', 'MAIN_GUDANG'))),
+      getDocs(query(collection(db, 'stock_adjustments'), where('warehouseId', '==', 'MAIN_GUDANG'))),
+      getDocs(query(collection(db, 'transactions'), where('warehouseId', '==', 'MAIN_GUDANG'))),
+      getDocs(query(collection(db, 'items'), where('warehouseId', '==', 'MAIN_GUDANG'))),
+    ];
+    if (opts?.includeCategories) {
+      queries.push(
+        getDocs(query(collection(db, 'categories'), where('warehouseId', '==', 'MAIN_GUDANG')))
+      );
+    }
+
+    const snaps = await Promise.all(queries);
+    const [detailSnap, movSnap, adjSnap, txSnap, itemSnap, catSnap] = snaps;
+
+    const allRefs = [
+      ...detailSnap.docs.map((d) => d.ref),
+      ...movSnap.docs.map((d) => d.ref),
+      ...adjSnap.docs.map((d) => d.ref),
+      ...txSnap.docs.map((d) => d.ref),
+      ...itemSnap.docs.map((d) => d.ref),
+      ...(catSnap ? catSnap.docs.map((d) => d.ref) : []),
+    ];
+
+    for (let i = 0; i < allRefs.length; i += 400) {
+      const chunk = allRefs.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const refDoc of chunk) {
+        batch.delete(refDoc);
+      }
+      await batch.commit();
+    }
+
+    const result: ResetWarehouseResult = {
+      deletedItems: itemSnap.size,
+      deletedTransactions: txSnap.size,
+      deletedDetails: detailSnap.size,
+      deletedMovements: movSnap.size,
+      deletedAdjustments: adjSnap.size,
+      deletedCategories: catSnap ? catSnap.size : 0,
+    };
+
+    await setDoc(
+      doc(db, 'audit_logs', makeSafeId('LOG')),
+      buildAuditPayload(
+        actor,
+        'RESET_SEMUA_BARANG',
+        'warehouse',
+        'MAIN_GUDANG',
+        `Mengosongkan seluruh data gudang (${result.deletedItems} barang, ${result.deletedTransactions} transaksi, ${result.deletedMovements} mutasi)`,
+        {
+          afterData: result,
+          reason: 'Reset seluruh data barang baik yang sudah bertransaksi maupun yang belum',
+        }
+      )
+    );
+
+    return result;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, 'items/reset_all');
   }
 }
 
